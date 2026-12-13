@@ -1,0 +1,2 @@
+# Optional Windows compiler; install with --target tools/cpp-toolchain
+ziglang==0.17.1

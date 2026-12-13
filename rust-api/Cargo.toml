@@ -1,0 +1,23 @@
+[package]
+name = "jellyfish-api"
+version = "1.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "HTTP API for jellyfish chess analysis and positional plans"
+repository = "https://github.com/klygam-hue/jellyfish-chess-api"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+libloading = "0.8"
+num_cpus = "1.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shakmaty = "0.30.3"
+subtle = "2.6"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+pgn-reader = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
