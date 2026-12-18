@@ -84,6 +84,22 @@ class NativeCoreTests(unittest.TestCase):
             self.assertEqual(_library().sc_evaluate(fen), evaluate(board), board.fen())
             board.push(rng.choice(list(board.legal_moves)))
 
+    def test_pawn_cache_keeps_dynamic_blockers_and_king_safety(self):
+        engine = NativeEngine(8, selective=False)
+        positions = [
+            "7k/8/4r3/4P3/8/8/8/K7 w - - 0 25",
+            "7k/8/3r4/4P3/8/8/8/K7 w - - 0 25",
+            "7k/8/8/4P3/3r4/8/6K1/8 w - - 0 25",
+        ]
+        for fen in positions + positions[::-1]:
+            with self.subTest(fen=fen):
+                board = chess.Board(fen)
+                limits = SearchLimits(None, 3)
+                expected = Engine(8, selective=False).search(board, limits)
+                result = engine.search(board, limits)
+                self.assertEqual(result.score, expected.score)
+                self.assertIn(result.move, board.legal_moves)
+
     def test_native_search_finds_mate_and_free_queen(self):
         board = chess.Board('7k/5Q2/6K1/8/8/8/8/8 w - - 0 1')
         result = NativeEngine(1).search(board, SearchLimits(None, 3))

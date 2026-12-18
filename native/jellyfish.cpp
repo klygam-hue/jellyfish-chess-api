@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -47,7 +48,7 @@ namespace jellyfish
     struct Tables
     {
         int mg[6][64]{}, eg[6][64]{};
-        uint64_t files[8]{}, passed[2][64]{};
+        uint64_t files[8]{}, adjacent[8]{}, passed[2][64]{}, shelter[2][64]{};
         Tables()
         {
             for (int sq = 0; sq < 64; ++sq)
@@ -76,7 +77,16 @@ namespace jellyfish
                     if (other / 8 < r)
                         passed[1][sq] |= 1ULL << other;
                 }
+                for (int file = std::max(0, f - 1); file <= std::min(7, f + 1); ++file)
+                {
+                    if (r < 7)
+                        shelter[0][sq] |= 1ULL << ((r + 1) * 8 + file);
+                    if (r > 0)
+                        shelter[1][sq] |= 1ULL << ((r - 1) * 8 + file);
+                }
             }
+            for (int f = 0; f < 8; ++f)
+                adjacent[f] = (f ? files[f - 1] : 0) | (f < 7 ? files[f + 1] : 0);
         }
     };
     const Tables tables;
@@ -89,115 +99,164 @@ namespace jellyfish
             return false;
         if (board.pieces(PieceType::KNIGHT))
             return board.occ().count() == 3;
-        auto bishops = board.pieces(PieceType::BISHOP);
-        if (!bishops)
-            return true;
-        int color = -1;
-        while (bishops)
-        {
-            int square = bishops.pop(), current = (square % 8 + square / 8) % 2;
-            if (color != -1 && current != color)
-                return false;
-            color = current;
-        }
-        return true;
+        const uint64_t bishops = board.pieces(PieceType::BISHOP).getBits();
+        constexpr uint64_t light = 0x55aa55aa55aa55aaULL;
+        return !(bishops & light) || !(bishops & ~light);
     }
 
-    int evaluate(const Board &board)
+    struct PawnScore
     {
+        int mg = 0, eg = 0;
+        uint64_t passed[2]{};
+    };
+
+    PawnScore evaluate_pawns(uint64_t white, uint64_t black)
+    {
+        PawnScore score;
+        const uint64_t sides[] = {white, black};
+        for (int ci = 0; ci < 2; ++ci)
+        {
+            const uint64_t pawns = sides[ci], enemy_pawns = sides[ci ^ 1];
+            const int count = popcount(pawns);
+            int mg = MG[0] * count, eg = EG[0] * count;
+            auto pieces = Bitboard(pawns);
+            while (pieces)
+            {
+                const Square sq = pieces.pop();
+                const int s = sq.index(), relative = ci == 0 ? s : s ^ 56;
+                const int r = relative / 8;
+                mg += tables.mg[0][relative];
+                eg += tables.eg[0][relative];
+                if (!(pawns & tables.adjacent[s % 8]))
+                {
+                    mg -= 14;
+                    eg -= 12;
+                }
+                if (!(enemy_pawns & tables.passed[ci][s]))
+                {
+                    score.passed[ci] |= 1ULL << s;
+                    mg += r * r * 2;
+                    eg += r * r * 5;
+                    if (pawns & attacks::pawn(Color(ci ^ 1), sq).getBits())
+                    {
+                        mg += r * 3;
+                        eg += r * 6;
+                    }
+                }
+            }
+            uint64_t occupied_files = pawns | (pawns >> 32);
+            occupied_files |= occupied_files >> 16;
+            occupied_files |= occupied_files >> 8;
+            const int doubled = count - popcount(occupied_files & 0xff);
+            mg -= doubled * 14;
+            eg -= doubled * 20;
+            const int sign = ci == 0 ? 1 : -1;
+            score.mg += sign * mg;
+            score.eg += sign * eg;
+        }
+        return score;
+    }
+
+    struct SideTerms
+    {
+        Color color;
+        Bitboard occupied, mobility_mask, attacked;
+        uint64_t pawns, enemy_pawns;
         int mg = 0, eg = 0, phase = 0;
+
+        template<PieceType::underlying role>
+        void add(const Board &board)
+        {
+            constexpr int pt = static_cast<int>(role);
+            auto pieces = board.pieces(PieceType(role), color);
+            const int count = pieces.count();
+            phase += PHASE[pt] * count;
+            mg += MG[pt] * count;
+            eg += EG[pt] * count;
+            if constexpr (pt == 2)
+            {
+                if (count >= 2)
+                {
+                    mg += 30;
+                    eg += 45;
+                }
+            }
+            while (pieces)
+            {
+                const Square sq = pieces.pop();
+                const int s = sq.index(), relative = color == Color::WHITE ? s : s ^ 56;
+                mg += tables.mg[pt][relative];
+                eg += tables.eg[pt][relative];
+                const Bitboard a = pt == 1 ? attacks::knight(sq) : pt == 2 ? attacks::bishop(sq, occupied)
+                                                         : pt == 3   ? attacks::rook(sq, occupied)
+                                                                     : attacks::queen(sq, occupied);
+                attacked |= a;
+                const int mobility = (a & mobility_mask).count();
+                mg += mobility * (pt <= 2 ? 4 : 2);
+                eg += mobility * 3;
+                if constexpr (pt == 1)
+                {
+                    if (relative / 8 >= 3 && relative / 8 <= 5 && (pawns & attacks::pawn(~color, sq).getBits())
+                        && !(enemy_pawns & tables.passed[int(color)][s] & ~tables.files[s % 8]))
+                    {
+                        mg += 22;
+                        eg += 10;
+                    }
+                }
+                if constexpr (pt == 3)
+                {
+                    if (!(pawns & tables.files[s % 8]))
+                    {
+                        mg += enemy_pawns & tables.files[s % 8] ? 12 : 25;
+                        eg += 10;
+                    }
+                }
+            }
+        }
+    };
+
+    int evaluate(const Board &board, const PawnScore &pawn_score)
+    {
+        int mg = pawn_score.mg, eg = pawn_score.eg, phase = 0;
+        const auto occupied = board.occ();
+        Bitboard attacked[2]{}, king_ring[2]{};
         for (int ci = 0; ci < 2; ++ci)
         {
             Color color(ci);
-            auto own = board.us(color);
             uint64_t enemy = board.us(~color).getBits();
             uint64_t pawns = board.pieces(PieceType::PAWN, color).getBits();
             uint64_t enemy_pawns = board.pieces(PieceType::PAWN, ~color).getBits();
-            int cmg = 0, ceg = 0;
-            for (int pt = 0; pt < 6; ++pt)
+            const auto king = board.kingSq(color);
+            king_ring[ci] = attacks::king(king);
+            const Bitboard initial_attacks = king_ring[ci] | (ci == 0
+                ? attacks::pawnLeftAttacks<Color::WHITE>(Bitboard(pawns)) | attacks::pawnRightAttacks<Color::WHITE>(Bitboard(pawns))
+                : attacks::pawnLeftAttacks<Color::BLACK>(Bitboard(pawns)) | attacks::pawnRightAttacks<Color::BLACK>(Bitboard(pawns)));
+            SideTerms terms{color, occupied, ~board.us(color), initial_attacks, pawns, enemy_pawns};
+            terms.add<PieceType::KNIGHT>(board);
+            terms.add<PieceType::BISHOP>(board);
+            terms.add<PieceType::ROOK>(board);
+            terms.add<PieceType::QUEEN>(board);
+            const int relative_king = ci == 0 ? king.index() : king.index() ^ 56;
+            terms.mg += tables.mg[5][relative_king];
+            terms.eg += tables.eg[5][relative_king];
+            terms.mg += 12 * popcount(pawns & tables.shelter[ci][king.index()]);
+            auto blocked = Bitboard(pawn_score.passed[ci] & (ci == 0 ? enemy >> 8 : enemy << 8));
+            while (blocked)
             {
-                auto pieces = board.pieces(PieceType(static_cast<PieceType::underlying>(pt)), color);
-                int count = pieces.count();
-                phase += PHASE[pt] * count;
-                cmg += MG[pt] * count;
-                ceg += EG[pt] * count;
-                if (pt == 2 && count >= 2)
-                {
-                    cmg += 30;
-                    ceg += 45;
-                }
-                while (pieces)
-                {
-                    Square sq = pieces.pop();
-                    int s = sq.index(), relative = ci == 0 ? s : s ^ 56;
-                    cmg += tables.mg[pt][relative];
-                    ceg += tables.eg[pt][relative];
-                    if (pt >= 1 && pt <= 4)
-                    {
-                        Bitboard a = pt == 1 ? attacks::knight(sq) : pt == 2 ? attacks::bishop(sq, board.occ())
-                                                                 : pt == 3   ? attacks::rook(sq, board.occ())
-                                                                             : attacks::queen(sq, board.occ());
-                        int mobility = (a & ~own).count();
-                        cmg += mobility * (pt <= 2 ? 4 : 2);
-                        ceg += mobility * 3;
-                    }
-                    if (pt == 1 && relative / 8 >= 3 && relative / 8 <= 5 && (pawns & attacks::pawn(~color, sq).getBits()) && !(enemy_pawns & tables.passed[ci][s] & ~tables.files[s % 8]))
-                    {
-                        cmg += 22;
-                        ceg += 10;
-                    }
-                    if (pt == 3 && !(pawns & tables.files[s % 8]))
-                    {
-                        cmg += enemy_pawns & tables.files[s % 8] ? 12 : 25;
-                        ceg += 10;
-                    }
-                    if (pt == 0)
-                    {
-                        int f = s % 8, r = relative / 8;
-                        uint64_t adjacent = (f ? tables.files[f - 1] : 0) | (f < 7 ? tables.files[f + 1] : 0);
-                        if (!(pawns & adjacent))
-                        {
-                            cmg -= 14;
-                            ceg -= 12;
-                        }
-                        if (!(enemy_pawns & tables.passed[ci][s]))
-                        {
-                            cmg += r * r * 2;
-                            ceg += r * r * 5;
-                            if (pawns & attacks::pawn(~color, sq).getBits())
-                            {
-                                cmg += r * 3;
-                                ceg += r * 6;
-                            }
-                            if (r < 7 && (enemy & (1ULL << (s + (ci == 0 ? 8 : -8)))))
-                                ceg -= r * 4;
-                        }
-                    }
-                }
+                const int square = blocked.pop();
+                terms.eg -= 4 * ((ci == 0 ? square : square ^ 56) / 8);
             }
-            for (int f = 0; f < 8; ++f)
-            {
-                int doubled = std::max(0, popcount(pawns & tables.files[f]) - 1);
-                cmg -= doubled * 14;
-                ceg -= doubled * 20;
-            }
-            int king = board.kingSq(color).index(), forward = king / 8 + (ci == 0 ? 1 : -1);
-            if (forward >= 0 && forward < 8)
-                for (int f = std::max(0, king % 8 - 1); f < std::min(8, king % 8 + 2); ++f)
-                    if (pawns & (1ULL << (forward * 8 + f)))
-                        cmg += 12;
-            auto ring = attacks::king(Square(king));
-            while (ring)
-                if (board.isAttacked(ring.pop(), ~color))
-                    cmg -= 9;
-            int sign = ci == 0 ? 1 : -1;
-            mg += sign * cmg;
-            eg += sign * ceg;
+            attacked[ci] = terms.attacked;
+            const int sign = ci == 0 ? 1 : -1;
+            mg += sign * terms.mg;
+            eg += sign * terms.eg;
+            phase += terms.phase;
         }
+        mg += 9 * ((king_ring[1] & attacked[0]).count() - (king_ring[0] & attacked[1]).count());
         phase = std::min(24, phase);
         int numerator = mg * phase + eg * (24 - phase);
         int score = numerator >= 0 ? numerator / 24 : -((-numerator + 23) / 24);
-        if (board.occ().count() == 3)
+        if (occupied.count() == 3)
         {
             const auto majors = board.pieces(PieceType::ROOK) | board.pieces(PieceType::QUEEN);
             if (majors)
@@ -211,6 +270,12 @@ namespace jellyfish
             }
         }
         return (board.sideToMove() == Color::WHITE ? score : -score) + 10;
+    }
+
+    int evaluate(const Board &board)
+    {
+        return evaluate(board, evaluate_pawns(board.pieces(PieceType::PAWN, Color::WHITE).getBits(),
+                                              board.pieces(PieceType::PAWN, Color::BLACK).getBits()));
     }
 
     Board load_board(const char *fen)
@@ -245,6 +310,18 @@ namespace jellyfish
     struct Slot
     {
         std::atomic<uint64_t> data{0}, signature{0};
+    };
+
+    struct EvaluationEntry
+    {
+        uint64_t key = 0;
+        int score = INF;
+    };
+
+    struct PawnEntry
+    {
+        uint64_t white = 0, black = 0;
+        PawnScore score;
     };
 
     class Cache
@@ -330,6 +407,10 @@ namespace jellyfish
         std::array<std::vector<Move>, MAX_PLY + 2> pv;
         std::array<std::array<Move, 2>, MAX_PLY + 2> killers;
         std::vector<Movelist> move_lists = std::vector<Movelist>(MAX_PLY);
+        using RankedMoves = std::array<uint64_t, constants::MAX_MOVES>;
+        std::vector<RankedMoves> ranked_lists = std::vector<RankedMoves>(MAX_PLY);
+        std::vector<EvaluationEntry> evaluations = std::vector<EvaluationEntry>(32768);
+        std::vector<PawnEntry> pawn_cache = std::vector<PawnEntry>(4096);
         Movelist promotion_moves;
         int history[2][64][64]{};
         Movelist roots;
@@ -384,6 +465,22 @@ namespace jellyfish
         {
             return board.halfMoveClock() >= 100 || insufficient(board) || board.isRepetition(2);
         }
+        int static_score()
+        {
+            const auto hash = board.hash();
+            auto &entry = evaluations[hash & (evaluations.size() - 1)];
+            if (entry.key == hash && entry.score != INF)
+                return entry.score;
+            const auto white = board.pieces(PieceType::PAWN, Color::WHITE).getBits();
+            const auto black = board.pieces(PieceType::PAWN, Color::BLACK).getBits();
+            const auto pawn_key = (white * 0x9e3779b97f4a7c15ULL) ^ (black * 0xd6e8feb86659fd93ULL);
+            auto &pawns = pawn_cache[(pawn_key ^ (pawn_key >> 32)) & (pawn_cache.size() - 1)];
+            if (pawns.white != white || pawns.black != black)
+                pawns = {white, black, evaluate_pawns(white, black)};
+            const int score = evaluate(board, pawns.score);
+            entry = {hash, score};
+            return score;
+        }
         static int pack(int value, int ply)
         {
             return value >= MATE_THRESHOLD ? value + ply : value <= -MATE_THRESHOLD ? value - ply
@@ -419,26 +516,24 @@ namespace jellyfish
             }
             return value;
         }
+        void rank_moves(const Movelist &moves, Move tt_move, int ply, RankedMoves &ranked)
+        {
+            static_assert(constants::MAX_MOVES <= 256);
+            for (int i = 0; i < moves.size(); ++i)
+            {
+                const uint64_t score = uint32_t(priority(moves[i], tt_move, ply)) ^ 0x80000000U;
+                ranked[i] = (score << 24) | (uint64_t(constants::MAX_MOVES - 1 - i) << 16) | moves[i].move();
+            }
+        }
         void ordered(Movelist &moves, Move tt_move, int ply)
         {
             if (moves.size() < 2)
                 return;
-            struct RankedMove
-            {
-                int64_t rank;
-                Move move;
-            };
-            std::array<RankedMove, constants::MAX_MOVES> ranked;
+            auto &ranked = ranked_lists[ply];
+            rank_moves(moves, tt_move, ply, ranked);
+            std::sort(ranked.begin(), ranked.begin() + moves.size(), std::greater<uint64_t>());
             for (int i = 0; i < moves.size(); ++i)
-            {
-                const auto score = int64_t(priority(moves[i], tt_move, ply));
-                ranked[i] = {score * constants::MAX_MOVES - i, moves[i]};
-            }
-            std::sort(ranked.begin(), ranked.begin() + moves.size(),
-                      [](const auto &a, const auto &b)
-                      { return a.rank > b.rank; });
-            for (int i = 0; i < moves.size(); ++i)
-                moves[i] = ranked[i].move;
+                moves[i] = Move(uint16_t(ranked[i]));
         }
         Movelist legal() const
         {
@@ -469,10 +564,10 @@ namespace jellyfish
             if (draw())
                 return 0;
             if (ply >= MAX_PLY - 1)
-                return evaluate(board);
+                return static_score();
             if (!checked)
             {
-                int stand = evaluate(board);
+                int stand = static_score();
                 if (stand >= beta)
                     return stand;
                 alpha = std::max(alpha, stand);
@@ -542,7 +637,7 @@ namespace jellyfish
             if (ply > 0 && draw())
                 return 0;
             if (ply >= MAX_PLY - 1)
-                return evaluate(board);
+                return static_score();
             const bool restricted_root = ply == 0 && roots.size() != moves.size();
             if (ply == 0)
                 moves = roots;
@@ -550,12 +645,21 @@ namespace jellyfish
             Move tt_move(Move::NO_MOVE);
             if (entry.depth >= 0 && std::find(moves.begin(), moves.end(), entry.move) != moves.end())
                 tt_move = entry.move;
-            ordered(moves, ply == 0 && root_preference.move() ? root_preference : tt_move, ply);
+            auto &ranked = ranked_lists[ply];
+            rank_moves(moves, ply == 0 && root_preference.move() ? root_preference : tt_move, ply, ranked);
+            const auto end = ranked.begin() + moves.size();
+            const bool defer_sort = beta - alpha == 1 && moves.size() > 1;
+            if (defer_sort)
+                std::iter_swap(ranked.begin(), std::max_element(ranked.begin(), end));
+            else
+                std::sort(ranked.begin(), end, std::greater<uint64_t>());
             int best = -INF;
             Move best_move(Move::NO_MOVE);
             for (int index = 0; index < moves.size(); ++index)
             {
-                Move m = moves[index];
+                if (defer_sort && index == 1)
+                    std::sort(ranked.begin() + 1, end, std::greater<uint64_t>());
+                const Move m{static_cast<uint16_t>(ranked[index])};
                 bool quiet = !board.isCapture(m) && m.typeOf() != Move::PROMOTION;
                 const auto previous = push(m);
                 int score;
@@ -677,7 +781,7 @@ namespace jellyfish
             ordered(roots, root_preference, 0);
             if (helper)
                 root_preference = roots[(helper * 3 + helper / 3) % roots.size()];
-            Result best{evaluate(board), 0, 0, false, {roots.front()}};
+            Result best{static_score(), 0, 0, false, {roots.front()}};
             int stable = 0;
             const int ceiling = depth_limit == 0 ? MAX_PLY - 1 : depth_limit;
             const bool parallel = workers > 1 && ceiling >= 6 && !node_limit && roots.size() > 1 && (seconds == 0 || seconds >= 0.12);
