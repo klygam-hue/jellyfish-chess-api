@@ -17,7 +17,7 @@ from .position import position_key
 MATE = 30_000
 MATE_THRESHOLD = 29_000
 INF = 32_000
-MAX_PLY = 96
+MAX_PLY = 191
 EXACT, LOWER, UPPER = 0, 1, 2
 
 

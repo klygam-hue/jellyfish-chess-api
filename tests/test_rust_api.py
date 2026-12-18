@@ -72,13 +72,15 @@ class RustApiTests(unittest.TestCase):
 
     def test_depth_choices_accept_auto_and_preserve_the_default(self):
         terminal_in_one = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1"
-        for options, expected in (({}, 64), ({"max_depth": None}, None), ({"max_depth": 95}, 95)):
+        for options, expected in (({}, 64), ({"max_depth": None}, None),
+                                  ({"max_depth": 95}, 95), ({"max_depth": 96}, 96),
+                                  ({"max_depth": 190}, 190)):
             with self.subTest(options=options):
                 status, data = self.request("/v1/analyze", {"fen": terminal_in_one, **options})
                 self.assertEqual(status, 200)
                 self.assertEqual(data["search"]["max_depth"], expected)
                 self.assertEqual(data["search"]["depth"], 1)
-        for invalid in (0, 96, 1.5, True, "8"):
+        for invalid in (0, 191, 1.5, True, "8"):
             with self.subTest(invalid=invalid):
                 self.assertEqual(self.request("/v1/analyze", {"max_depth": invalid})[0], 400)
 

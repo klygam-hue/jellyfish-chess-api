@@ -26,7 +26,8 @@ namespace jellyfish
 {
     using namespace chess;
     using Clock = std::chrono::steady_clock;
-    constexpr int MATE = 30000, MATE_THRESHOLD = 29000, INF = 32000, MAX_PLY = 96;
+    constexpr int MATE = 30000, MATE_THRESHOLD = 29000, INF = 32000, MAX_PLY = 191;
+    static_assert(MAX_PLY <= 255);
     constexpr int EXACT = 0, LOWER = 1, UPPER = 2;
     constexpr int MAX_THREADS = 128;
     constexpr int MG[] = {100, 325, 340, 500, 975, 0};

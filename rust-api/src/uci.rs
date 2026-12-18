@@ -18,7 +18,7 @@ use shakmaty::{
 };
 
 use crate::{
-    engine::{Control, Engine, Limits, Search},
+    engine::{Control, Engine, Limits, MAX_DEPTH, Search},
     library::{self, Import},
     position::{Game, fen, legal_uci, move_json, plan, uci},
 };
@@ -310,8 +310,13 @@ pub fn uci_loop() -> Result<(), Box<dyn std::error::Error>> {
                 let depth = limits
                     .get("depth")
                     .copied()
-                    .unwrap_or_else(|| limits.get("mate").map_or(64, |mate| mate.saturating_mul(2)))
-                    .clamp(1, 95) as i32;
+                    .unwrap_or_else(|| {
+                        let default = if infinite { MAX_DEPTH as u64 } else { 64 };
+                        limits
+                            .get("mate")
+                            .map_or(default, |mate| mate.saturating_mul(2))
+                    })
+                    .clamp(1, MAX_DEPTH as u64) as i32;
                 let nodes = *limits.get("nodes").unwrap_or(&0);
                 let roots = roots.join(" ");
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -493,7 +498,7 @@ pub fn command(
     }
     if !seconds.is_finite()
         || seconds <= 0.0
-        || !(1..=95).contains(&depth)
+        || !(1..=MAX_DEPTH).contains(&depth)
         || hash.is_some_and(|size| !(1..=1024).contains(&size))
     {
         return Err("invalid search limits".into());

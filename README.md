@@ -41,7 +41,7 @@ Send `Content-Type: application/json` with every POST request.
 | `moves` | Up to 512 legal moves from that position as UCI or SAN strings. The default is `[]`. Replay preserves repetition history. |
 | `request_id` | An optional printable string of 1–64 characters. The API echoes it or generates an ID. |
 | `time_ms` | Search time from 50 to 10,000 milliseconds. The default is 1,000. Applies to `/v1/analyze`. |
-| `max_depth` | Maximum search depth from 1 to 95 plies. Send `null` for Auto, or omit the field to use 64. Applies to `/v1/analyze`. |
+| `max_depth` | Maximum search depth from 1 to 190 plies. Send `null` for Auto, or omit the field to use 64. Applies to `/v1/analyze`. |
 
 ```sh
 curl -sS http://127.0.0.1:8796/v1/analyze \
