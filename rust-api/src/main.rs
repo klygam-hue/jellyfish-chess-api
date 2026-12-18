@@ -153,7 +153,7 @@ fn parse_search_depth(value: &Value) -> Result<Option<i32>, &'static str> {
         .as_u64()
         .filter(|depth| (1..=MAX_DEPTH as u64).contains(depth))
         .map(|depth| Some(depth as i32))
-        .ok_or("max_depth must be an integer from 1 to 190 or null.")
+        .ok_or("max_depth must be an integer from 1 to 380 or null.")
 }
 
 fn respond(

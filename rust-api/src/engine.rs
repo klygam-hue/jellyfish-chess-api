@@ -17,7 +17,7 @@ use libloading::Library;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub const MAX_DEPTH: i32 = 190;
+pub const MAX_DEPTH: i32 = 380;
 pub const MAX_THREADS: usize = 64;
 
 type Stop = Option<extern "C" fn() -> c_int>;

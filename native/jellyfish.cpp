@@ -26,8 +26,8 @@ namespace jellyfish
 {
     using namespace chess;
     using Clock = std::chrono::steady_clock;
-    constexpr int MATE = 30000, MATE_THRESHOLD = 29000, INF = 32000, MAX_PLY = 191;
-    static_assert(MAX_PLY <= 255);
+    constexpr int MATE = 30000, MATE_THRESHOLD = 29000, INF = 32000, MAX_PLY = 381;
+    static_assert(MAX_PLY <= 65535 && MAX_PLY < MATE - MATE_THRESHOLD);
     constexpr int EXACT = 0, LOWER = 1, UPPER = 2;
     constexpr int MAX_THREADS = 128;
     constexpr int MG[] = {100, 325, 340, 500, 975, 0};
@@ -271,8 +271,8 @@ namespace jellyfish
             const uint64_t data = slot.data.load(std::memory_order_relaxed);
             if (!data || (slot.signature.load(std::memory_order_relaxed) ^ data) != hash)
                 return {};
-            return {int((data >> 16) & 0xffff) - MATE, int((data >> 32) & 0xff) - 1,
-                    int(data >> 40), Move(uint16_t(data))};
+            return {int((data >> 16) & 0xffff) - MATE, int((data >> 32) & 0xffff) - 1,
+                    int(data >> 48), Move(uint16_t(data))};
         }
 
         void write(uint64_t hash, int score, int depth, int bound, Move move)
@@ -280,7 +280,8 @@ namespace jellyfish
             auto &slot = slots[hash & (count - 1)];
             if (depth < read(hash).depth)
                 return;
-            const uint64_t data = uint64_t(move.move()) | (uint64_t(score + MATE) << 16) | (uint64_t(depth + 1) << 32) | (uint64_t(bound) << 40);
+            const uint64_t data = uint64_t(move.move()) | (uint64_t(score + MATE) << 16)
+                                  | (uint64_t(depth + 1) << 32) | (uint64_t(bound) << 48);
             slot.signature.store(hash ^ data, std::memory_order_relaxed);
             slot.data.store(data, std::memory_order_relaxed);
         }
@@ -328,6 +329,8 @@ namespace jellyfish
         uint64_t nodes = 0, max_nodes = 0, signature = 0;
         std::array<std::vector<Move>, MAX_PLY + 2> pv;
         std::array<std::array<Move, 2>, MAX_PLY + 2> killers;
+        std::vector<Movelist> move_lists = std::vector<Movelist>(MAX_PLY);
+        Movelist promotion_moves;
         int history[2][64][64]{};
         Movelist roots;
         Move root_preference{Move::NO_MOVE};
@@ -453,7 +456,8 @@ namespace jellyfish
             visit();
             pv[ply].clear();
             const bool checked = board.inCheck();
-            Movelist moves;
+            auto &moves = move_lists[ply];
+            moves.clear();
             if (checked)
             {
                 movegen::legalmoves(moves, board);
@@ -478,8 +482,8 @@ namespace jellyfish
                 const auto promotion_rank = side == Color::WHITE ? 0x00ff000000000000ULL : 0x000000000000ff00ULL;
                 if (board.pieces(PieceType::PAWN, side).getBits() & promotion_rank)
                 {
-                    const auto candidates = legal();
-                    for (Move m : candidates)
+                    movegen::legalmoves(promotion_moves, board);
+                    for (Move m : promotion_moves)
                         if (board.isCapture(m) || m.typeOf() == Move::PROMOTION)
                             moves.add(m);
                 }
@@ -530,7 +534,8 @@ namespace jellyfish
                     return score;
                 }
             }
-            auto moves = legal();
+            auto &moves = move_lists[ply];
+            movegen::legalmoves(moves, board);
             bool checked = board.inCheck();
             if (moves.empty())
                 return checked ? -MATE + ply : 0;
