@@ -714,6 +714,33 @@ namespace jellyfish
                 tt->write(hash, pack(best, ply), depth, bound, best_move);
             return best;
         }
+        void extend_line(Result &result)
+        {
+            if (result.line.empty() || result.line.size() >= size_t(result.depth))
+                return;
+            std::vector<uint64_t> previous;
+            previous.reserve(result.depth);
+            for (Move move : result.line)
+            {
+                if (!board.isLegal(move))
+                    break;
+                previous.push_back(push(move));
+            }
+            if (previous.size() == result.line.size())
+                while (result.line.size() < size_t(result.depth) && !draw())
+                {
+                    const auto entry = tt->read(key());
+                    if (entry.bound != EXACT || entry.depth < result.depth - int(result.line.size()) || !board.isLegal(entry.move))
+                        break;
+                    result.line.push_back(entry.move);
+                    previous.push_back(push(entry.move));
+                }
+            while (!previous.empty())
+            {
+                pop(result.line[previous.size() - 1], previous.back());
+                previous.pop_back();
+            }
+        }
         std::string record(const Result &result) const
         {
             std::ostringstream out;
@@ -862,6 +889,7 @@ namespace jellyfish
                     best.line = std::move(candidate.line);
                 }
             }
+            extend_line(best);
             return best;
         }
     };

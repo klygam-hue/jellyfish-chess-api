@@ -1,14 +1,5 @@
 # Third-party notices
 
-## Python chess library
-
-The `chess==1.11.2` dependency is the python-chess project, licensed under
-GPL version 3 or later. Original copyright and license notices remain in its
-installed distribution.
-
-- Source: https://github.com/niklasf/python-chess
-- Documentation: https://python-chess.readthedocs.io/
-
 ## C++ rules library
 
 The move generator in `native/vendor/chess.hpp` is Disservin/chess-library (MIT).

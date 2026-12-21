@@ -19,12 +19,12 @@ fn compiler(root: &Path) -> Option<(PathBuf, bool)> {
         return Some((zig, true));
     }
     if let Some(paths) = env::var_os("PATH") {
-        for name in ["g++", "clang++"] {
+        for name in ["g++", "clang++", "zig"] {
             if let Some(candidate) = env::split_paths(&paths)
                 .map(|path| path.join(format!("{name}{}", env::consts::EXE_SUFFIX)))
                 .find(|path| path.is_file())
             {
-                return Some((candidate, false));
+                return Some((candidate, name == "zig"));
             }
         }
     }

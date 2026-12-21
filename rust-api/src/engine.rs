@@ -76,6 +76,7 @@ struct Manifest {
     binary_sha256: String,
 }
 
+#[derive(Clone, serde::Serialize)]
 pub struct Search {
     pub score: i32,
     pub depth: u32,
@@ -85,6 +86,7 @@ pub struct Search {
     pub variation: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Limits<'a> {
     pub cap: f64,
     pub soft: f64,
@@ -232,33 +234,6 @@ impl Engine {
         } else {
             1
         }
-    }
-
-    pub fn search(
-        &self,
-        fen: &str,
-        moves: &str,
-        hints: &str,
-        cap: f64,
-        soft: f64,
-        depth: i32,
-    ) -> Option<Search> {
-        let threads = self.workers(depth, cap, 0);
-        self.run(
-            fen,
-            moves,
-            hints,
-            Limits {
-                cap,
-                soft,
-                depth,
-                nodes: 0,
-                roots: "",
-                hash_mb: if threads > 1 { 64 } else { 16 },
-                threads,
-            },
-            None,
-        )
     }
 
     pub fn run(
@@ -411,6 +386,228 @@ impl Drop for Engine {
     fn drop(&mut self) {
         for item in self.handles.get_mut().unwrap().drain(..) {
             unsafe { (self.destroy)(item.raw.as_ptr()) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::position::{Game, fen, legal_uci, uci};
+    use serde_json::json;
+    use shakmaty::{Chess, EnPassantMode, Position};
+
+    fn engine() -> Engine {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../native/build");
+        Engine::load(&directory).expect("run build-native before cargo test")
+    }
+
+    fn game(value: serde_json::Value) -> Game {
+        Game::from_json(value.as_object().unwrap()).unwrap()
+    }
+
+    fn limits(depth: i32) -> Limits<'static> {
+        Limits {
+            cap: 0.0,
+            soft: 0.0,
+            depth,
+            nodes: 0,
+            roots: "",
+            hash_mb: 8,
+            threads: 1,
+        }
+    }
+
+    fn run(engine: &Engine, game: &Game, limits: Limits<'_>) -> Search {
+        engine
+            .run(&game.root_fen, &game.history, "", limits, None)
+            .unwrap()
+    }
+
+    fn replay(board: &Chess, line: &[String]) -> Chess {
+        let mut board = board.clone();
+        for text in line {
+            let mv = legal_uci(&board, text).expect("illegal principal variation");
+            board.play_unchecked(mv);
+        }
+        board
+    }
+
+    fn perft(board: &Chess, depth: u32) -> i64 {
+        if depth == 0 {
+            return 1;
+        }
+        board
+            .legal_moves()
+            .iter()
+            .map(|&mv| {
+                let mut next = board.clone();
+                next.play_unchecked(mv);
+                perft(&next, depth - 1)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn native_move_generation_matches_standard_chess() {
+        let engine = engine();
+        let native_perft = unsafe {
+            engine
+                ._library
+                .get::<unsafe extern "C" fn(*const c_char, i32) -> i64>(b"sc_perft\0")
+                .unwrap()
+        };
+        let start = game(json!({}));
+        let kiwi = game(
+            json!({"fen":"r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"}),
+        );
+        for (position, expected) in [(start, 197281), (kiwi, 4085603)] {
+            let input = CString::new(position.root_fen).unwrap();
+            assert_eq!(unsafe { native_perft(input.as_ptr(), 4) }, expected);
+        }
+        for position in [
+            "k3r3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+            "r3k2r/8/8/8/2b5/8/8/R3K2R w KQkq - 0 1",
+            "7k/P7/8/8/8/8/8/7K w - - 0 1",
+            "4k3/8/8/8/8/8/4r3/4K3 w - - 0 1",
+        ] {
+            let game = game(json!({"fen":position}));
+            let input = CString::new(position).unwrap();
+            assert_eq!(
+                unsafe { native_perft(input.as_ptr(), 3) },
+                perft(&game.board, 3)
+            );
+        }
+        let legal = unsafe {
+            engine
+                ._library
+                .get::<unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> i32>(
+                    b"sc_legal\0",
+                )
+                .unwrap()
+        };
+        let mut board = Chess::default();
+        let mut state = 20261108_u64;
+        for _ in 0..2000 {
+            if board.is_game_over() {
+                board = Chess::default();
+            }
+            let input = CString::new(fen(&board, EnPassantMode::Always)).unwrap();
+            let mut output = [0u8; 8192];
+            assert_eq!(
+                unsafe { legal(input.as_ptr(), output.as_mut_ptr().cast(), output.len()) },
+                0
+            );
+            let text = unsafe { CStr::from_ptr(output.as_ptr().cast()) }
+                .to_str()
+                .unwrap();
+            let actual: std::collections::BTreeSet<_> =
+                text.split_whitespace().map(str::to_owned).collect();
+            let moves = board.legal_moves();
+            assert_eq!(actual, moves.iter().map(|&mv| uci(mv)).collect());
+            assert!(engine.evaluate(input.to_str().unwrap()).is_some());
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            board.play_unchecked(moves[(state >> 32) as usize % moves.len()]);
+        }
+    }
+
+    #[test]
+    fn native_tactics_limits_and_history() {
+        let engine = engine();
+        let mate = game(json!({"fen":"7k/5Q2/6K1/8/8/8/8/8 w - - 0 1"}));
+        let result = run(&engine, &mate, limits(4));
+        assert_eq!(result.score, 29999);
+        assert!(replay(&mate.board, &result.variation).is_checkmate());
+        let queen = game(json!({"fen":"4k3/8/8/8/8/8/4q3/4R1K1 w - - 0 1"}));
+        assert_eq!(
+            run(
+                &engine,
+                &queen,
+                Limits {
+                    roots: "g1h1",
+                    ..limits(3)
+                }
+            )
+            .variation[0],
+            "g1h1"
+        );
+        assert_eq!(run(&engine, &queen, limits(4)).variation[0], "e1e2");
+        let start = game(json!({}));
+        let limited = run(
+            &engine,
+            &start,
+            Limits {
+                nodes: 200,
+                threads: 4,
+                ..limits(12)
+            },
+        );
+        assert_eq!(limited.nodes, 200);
+        assert!(limited.stopped);
+        replay(&start.board, &limited.variation);
+        let stopped = engine
+            .run(
+                &start.root_fen,
+                "",
+                "",
+                limits(12),
+                Some(Control {
+                    stop: Arc::new(AtomicBool::new(true)),
+                    progress: None,
+                }),
+            )
+            .unwrap();
+        assert!(stopped.stopped);
+        assert_eq!(stopped.depth, 0);
+        replay(&start.board, &stopped.variation);
+        let timed = run(
+            &engine,
+            &start,
+            Limits {
+                cap: 0.04,
+                ..limits(24)
+            },
+        );
+        assert!(timed.elapsed_ms < 500.0);
+        replay(&start.board, &timed.variation);
+        engine.clear();
+        let repeated = game(json!({"moves": (["g1f3", "g8f6", "f3g1", "f6g8"].repeat(4))}));
+        let result = run(&engine, &repeated, limits(4));
+        assert!(result.variation.is_empty());
+        assert_eq!(result.score, 0);
+        assert!(
+            Game::from_json(
+                json!({"fen":"8/8/8/8/8/8/8/8 w - - 0 1"})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn review_returns_five_distinct_legal_lines_for_each_side() {
+        let engine = engine();
+        for game in [game(json!({})), game(json!({"moves":["e4"]}))] {
+            let review = crate::review::review(&engine, &game, "", limits(4), None).unwrap();
+            assert_eq!(review.target_depth, 4);
+            assert_eq!(review.candidates.len(), 5);
+            assert_eq!(review.replies.len(), 5);
+            assert!(review.best.depth <= 4);
+            let mut opponent = game.board.clone();
+            let mv = legal_uci(&opponent, &review.best.variation[0]).unwrap();
+            opponent.play_unchecked(mv);
+            for (board, lines) in [
+                (&game.board, &review.candidates),
+                (&opponent, &review.replies),
+            ] {
+                let mut roots = std::collections::HashSet::new();
+                for line in lines {
+                    assert!(roots.insert(&line.variation[0]));
+                    assert_eq!(line.depth, 4);
+                    replay(board, &line.variation);
+                }
+            }
         }
     }
 }

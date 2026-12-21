@@ -325,24 +325,25 @@ pub fn uci_loop() -> Result<(), Box<dyn std::error::Error>> {
                 let game = game.clone();
                 let hints = book_hints(&game, own_book.then_some(&book));
                 let search = thread::spawn(move || {
-                    let result = engine.run(
-                        &game.root_fen,
-                        &game.history,
-                        &hints,
-                        Limits {
-                            cap,
-                            soft: 0.0,
-                            depth,
-                            nodes,
-                            roots: &roots,
-                            hash_mb: hash,
-                            threads,
-                        },
-                        Some(Control {
-                            stop: requested.clone(),
-                            progress: Some(Box::new(info)),
-                        }),
-                    );
+                    let limits = Limits {
+                        cap,
+                        soft: 0.0,
+                        depth,
+                        nodes,
+                        roots: &roots,
+                        hash_mb: hash,
+                        threads,
+                    };
+                    let control = Some(Control {
+                        stop: requested.clone(),
+                        progress: Some(Box::new(info)),
+                    });
+                    let result = if infinite || nodes != 0 {
+                        engine.run(&game.root_fen, &game.history, &hints, limits, control)
+                    } else {
+                        crate::review::review(&engine, &game, &hints, limits, control)
+                            .map(|result| result.best)
+                    };
                     if infinite {
                         while !requested.load(Ordering::Relaxed) {
                             thread::sleep(Duration::from_millis(5));
@@ -510,9 +511,9 @@ pub fn command(
     }
     let hash = hash.unwrap_or(if threads > 1 { 64 } else { 32 });
     let search = |game: &Game| {
-        engine.run(
-            &game.root_fen,
-            &game.history,
+        crate::review::review(
+            &engine,
+            game,
             &book_hints(game, book.as_ref()),
             Limits {
                 cap: if depth_only { 0.0 } else { seconds },
@@ -527,7 +528,8 @@ pub fn command(
         )
     };
     if name == "analyze" {
-        let result = search(&game).ok_or("search failed")?;
+        let review = search(&game).ok_or("search failed")?;
+        let result = review.best;
         let mv = result
             .variation
             .first()
@@ -545,7 +547,8 @@ pub fn command(
                 "move": mv.map(uci), "san": mv.map(|mv|SanPlus::from_move(game.board.clone(),mv).to_string()),
                 "score": result.score, "score_cp": result.score, "score_text": score_text,
                 "depth": result.depth, "nodes": result.nodes, "elapsed": result.elapsed_ms/1000.0,
-                "stopped": result.stopped, "pv": result.variation
+                "stopped": result.stopped, "pv": result.variation,
+                "review": {"target_depth": review.target_depth, "candidates": review.candidates, "opponent_replies": review.replies}
             }));
         } else {
             info(result);
@@ -591,7 +594,7 @@ pub fn command(
                     engine.clear();
                 }
                 "hint" => {
-                    if let Some(result) = search(&game)
+                    if let Some(result) = search(&game).map(|review| review.best)
                         && let Some(mv) = result
                             .variation
                             .first()
@@ -625,7 +628,7 @@ pub fn command(
             }
             continue;
         } else {
-            let reply = search(&game).and_then(|result| {
+            let reply = search(&game).map(|review| review.best).and_then(|result| {
                 result
                     .variation
                     .first()

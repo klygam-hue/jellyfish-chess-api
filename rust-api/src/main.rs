@@ -4,6 +4,7 @@ mod build_native;
 mod engine;
 mod library;
 mod position;
+mod review;
 mod uci;
 
 use std::{
@@ -23,7 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use engine::{Engine, MAX_DEPTH};
+use engine::{Engine, Limits, MAX_DEPTH, Search};
 use position::{Game, color, fen, legal_uci, move_json, plan, soft_time};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -145,6 +146,17 @@ fn score(board: &Chess, value: i32) -> Value {
     }
 }
 
+fn variation_json(board: &Chess, search: &Search, limit: usize) -> Option<Vec<Value>> {
+    let mut replay = board.clone();
+    let mut variation = Vec::new();
+    for text in search.variation.iter().take(limit) {
+        let mv = legal_uci(&replay, text)?;
+        variation.push(move_json(&replay, mv));
+        replay.play_unchecked(mv);
+    }
+    Some(variation)
+}
+
 fn parse_search_depth(value: &Value) -> Result<Option<i32>, &'static str> {
     if value.is_null() {
         return Ok(None);
@@ -188,24 +200,42 @@ fn respond(
     let strategic = plan(board);
     data["plan"] = strategic.json(board);
     if analyze {
-        let search = engine.search(
-            &game.root_fen,
-            &game.history,
+        let depth = max_depth.unwrap_or(0);
+        let threads = engine.workers(depth, cap, 0);
+        let review = review::review(
+            engine,
+            game,
             &strategic.hints(),
-            cap,
-            soft_time(board, cap),
-            max_depth.unwrap_or(0),
+            Limits {
+                cap,
+                soft: soft_time(board, cap),
+                depth,
+                nodes: 0,
+                roots: "",
+                hash_mb: if threads > 1 { 64 } else { 16 },
+                threads,
+            },
+            None,
         )?;
-        let mut variation = Vec::with_capacity(search.variation.len());
-        let mut replay = board.clone();
-        for uci in search.variation {
-            let mv = legal_uci(&replay, &uci)?;
-            variation.push(move_json(&replay, mv));
-            replay.play_unchecked(mv);
-        }
+        let search = &review.best;
+        let variation = variation_json(board, search, usize::MAX)?;
+        let mut opponent = board.clone();
+        opponent.play_unchecked(legal_uci(board, search.variation.first()?)?);
+        let lines =
+            |position: &Chess, searches: &[Search]| -> Option<Vec<Value>> {
+                searches.iter().map(|line| Some(json!({
+                "score": score(position, line.score), "depth": line.depth,
+                "variation": variation_json(position, line, review.target_depth as usize)?,
+                "nodes": line.nodes, "elapsed_ms": line.elapsed_ms, "stopped": line.stopped,
+            }))).collect()
+            };
         data["search"] = json!({"best_move": variation.first()?, "variation": variation,
             "score": score(board, search.score), "depth": search.depth, "max_depth": max_depth, "nodes": search.nodes,
-            "elapsed_ms": search.elapsed_ms, "stopped": search.stopped});
+            "elapsed_ms": search.elapsed_ms, "stopped": search.stopped,
+            "review": {"target_depth": review.target_depth,
+                "candidates": lines(board, &review.candidates)?,
+                "opponent_position": fen(&opponent, EnPassantMode::Legal),
+                "opponent_replies": lines(&opponent, &review.replies)?}});
     }
     Some(data)
 }
@@ -281,17 +311,27 @@ async fn position(State(app): State<Arc<App>>, request: Request) -> Response {
         }
     };
     let (cap, max_depth) = if analyze {
-        let Some(ms @ 50..=10000) = data.get("time_ms").map_or(Some(1000), Value::as_u64) else {
-            return bad_request(&id, "time_ms must be an integer from 50 to 10000.");
+        let cap = match data.get("time_ms") {
+            None => 1.0,
+            Some(Value::Null) => 0.0,
+            Some(value) => match value.as_u64() {
+                Some(ms @ 50..=10000) => ms as f64 / 1000.0,
+                _ => {
+                    return bad_request(
+                        &id,
+                        "time_ms must be an integer from 50 to 10000 or null.",
+                    );
+                }
+            },
         };
-        let max_depth = match data
-            .get("max_depth")
-            .map_or(Ok(Some(64)), parse_search_depth)
-        {
+        let max_depth = match data.get("max_depth").map_or(
+            Ok(Some(if cap == 0.0 { review::REVIEW_DEPTH } else { 64 })),
+            parse_search_depth,
+        ) {
             Ok(depth) => depth,
             Err(message) => return bad_request(&id, message),
         };
-        (ms as f64 / 1000.0, max_depth)
+        (cap, max_depth)
     } else {
         (1.0, None)
     };
