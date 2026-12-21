@@ -86,6 +86,12 @@ After the preliminary search, the engine searches up to five distinct legal cand
 
 Errors include `request_id` and an `error` object containing `code` and `message`. HTTP `400` means invalid input, `408` means the body took more than five seconds to arrive, `413` means the request exceeded 32 KiB, and `415` means the content type was incorrect. The server admits up to sixteen simultaneous body reads and two analysis jobs per process. A busy server replies with `429` and `Retry-After`. Every move in the native search result is independently replayed and validated in Rust before it is returned.
 
+## Position memory
+
+jellyfish keeps evaluated positions and completed search/review results in `data/position-memory.sqlite3`. The same position, repetition history, strategic hints, root restrictions, and search depth can reuse an earlier result when the previous calculation meets the requested depth or time budget. A deeper search or a longer time budget can calculate new results. Cached principal variations are checked for legal moves before use. The memory is versioned by the native engine checksum, so a rebuilt engine does not reuse obsolete scores. The database is bounded to approximately 50,000 records and is created automatically. Set `JELLYFISH_MEMORY_PATH` to an alternative database path or `:memory:` for session-only memory. If persistent storage is unavailable, the engine can continue with an in-memory cache.
+
+The API and terminal JSON include `cached` on the main search and reviewed lines. A completely reused analysis reports zero newly searched nodes. Exact-node and infinite UCI searches retain direct search semantics. The native transposition table continues to cache positions within searches.
+
 ## Remote access
 
 The default server accepts tokenless requests from the same computer. To accept remote requests, set the `JELLYFISH_API_TOKEN` environment variable to a strong random token of at least 24 printable ASCII characters without spaces, and select the interface with `--host`. Send `Authorization: Bearer <token>` with each request, including health checks. Use HTTPS at your reverse proxy to protect client requests and credentials in transit. A missing or invalid token receives `401`.

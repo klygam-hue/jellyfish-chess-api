@@ -547,7 +547,7 @@ pub fn command(
                 "move": mv.map(uci), "san": mv.map(|mv|SanPlus::from_move(game.board.clone(),mv).to_string()),
                 "score": result.score, "score_cp": result.score, "score_text": score_text,
                 "depth": result.depth, "nodes": result.nodes, "elapsed": result.elapsed_ms/1000.0,
-                "stopped": result.stopped, "pv": result.variation,
+                "stopped": result.stopped, "cached": result.cached, "pv": result.variation,
                 "review": {"target_depth": review.target_depth, "candidates": review.candidates, "opponent_replies": review.replies}
             }));
         } else {

@@ -44,6 +44,7 @@ fn http_contract_and_review() {
             .current_dir(root)
             .args(["--port", &port.to_string()])
             .env("JELLYFISH_API_TOKEN", token)
+            .env("JELLYFISH_MEMORY_PATH", ":memory:")
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -146,6 +147,20 @@ fn http_contract_and_review() {
             replay(board.clone(), &line["variation"]);
         }
     }
+    let cached: Value = serde_json::from_str(
+        &post(
+            "/v1/analyze",
+            json!({"moves":["e4","e7e5"],"time_ms":null,"max_depth":3}),
+        )
+        .error_for_status()
+        .unwrap()
+        .text()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cached["search"]["cached"], true);
+    assert_eq!(cached["search"]["nodes"], 0);
+    assert_eq!(cached["search"]["best_move"], search["best_move"]);
     let mate = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
     for depth in [
         json!(null),

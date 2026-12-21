@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use shakmaty::{
     CastlingMode, Chess, Color, EnPassantMode, Move, Position, Role, Square, fen::Fen,
     san::SanPlus, uci::UciMove,
@@ -112,8 +113,25 @@ impl Game {
             self.history.push(' ');
         }
         self.history.push_str(&uci(mv));
+        if self.board.is_irreversible(mv) {
+            self.repetitions.clear();
+        }
         self.board.play_unchecked(mv);
         self.record();
+    }
+
+    pub fn memory_key(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(repetition_key(&self.board).as_bytes());
+        digest.update(self.board.halfmoves().to_le_bytes());
+        let mut history: Vec<_> = self.repetitions.iter().collect();
+        history.sort_unstable_by_key(|(position, _)| *position);
+        for (position, count) in history {
+            digest.update((position.len() as u64).to_le_bytes());
+            digest.update(position.as_bytes());
+            digest.update(count.to_le_bytes());
+        }
+        digest.finalize().into()
     }
 
     pub fn outcome(&self, claim: bool) -> Option<(&'static str, &'static str)> {
@@ -449,6 +467,23 @@ mod tests {
             assert_eq!(GOALS[objective.goal].0, "advance_passed_pawn");
             assert_eq!(uci(objective.candidates[0].0), expected);
         }
+    }
+
+    #[test]
+    fn memory_key_respects_repetition_history_and_irreversible_moves() {
+        let a = game(json!({"moves":["Nf3","Nf6","Nc3","Nc6"]}));
+        let b = game(json!({"moves":["Nc3","Nc6","Nf3","Nf6"]}));
+        assert_eq!(a.board, b.board);
+        assert_ne!(a.memory_key(), b.memory_key());
+        let mut a = a;
+        let mut b = b;
+        for game in [&mut a, &mut b] {
+            game.push(legal_uci(&game.board, "e2e4").unwrap());
+        }
+        assert_eq!(a.memory_key(), b.memory_key());
+        let repeated = game(json!({"moves":["Nf3","Nf6","Ng1","Ng8"]}));
+        let from_fen = game(json!({"fen":fen(&repeated.board, EnPassantMode::Legal)}));
+        assert_ne!(repeated.memory_key(), from_fen.memory_key());
     }
 
     #[test]

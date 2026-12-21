@@ -11,11 +11,18 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use libloading::Library;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use shakmaty::Position;
+
+use crate::{
+    memory::PositionMemory,
+    position::{Game, legal_uci},
+};
 
 pub const MAX_DEPTH: i32 = 380;
 pub const MAX_THREADS: usize = 64;
@@ -66,6 +73,7 @@ pub struct Engine {
     max_threads: usize,
     clear: unsafe extern "C" fn(*mut c_void),
     handles: Mutex<Vec<CachedHandle>>,
+    pub memory: Option<PositionMemory>,
     _library: Library,
 }
 
@@ -76,13 +84,15 @@ struct Manifest {
     binary_sha256: String,
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, serde::Serialize, Deserialize)]
 pub struct Search {
     pub score: i32,
     pub depth: u32,
     pub nodes: u64,
     pub elapsed_ms: f64,
     pub stopped: bool,
+    #[serde(default)]
+    pub cached: bool,
     pub variation: Vec<String>,
 }
 
@@ -139,6 +149,13 @@ impl Drop for ResetControl {
 
 impl Engine {
     pub fn load(directory: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load_with_memory(directory, None)
+    }
+
+    fn load_with_memory(
+        directory: &Path,
+        memory_path: Option<&Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let directory = directory.canonicalize()?;
         let manifest: Manifest = serde_json::from_slice(&fs::read(directory.join("build.json"))?)?;
         let filename = Path::new(&manifest.binary);
@@ -203,15 +220,36 @@ impl Engine {
                 },
                 clear: *library.get(b"sc_clear\0")?,
                 handles: Mutex::new(Vec::new()),
+                memory: PositionMemory::open(&directory, &manifest.binary_sha256, memory_path),
                 _library: library,
             })
         }
     }
 
     pub fn evaluate(&self, fen: &str) -> Option<i32> {
+        let fields: Vec<_> = fen.split_whitespace().collect();
+        let key = self
+            .memory
+            .as_ref()
+            .filter(|_| {
+                fields.len() == 6
+                    && fields[4].parse::<u32>().is_ok()
+                    && fields[5].parse::<u32>().is_ok_and(|value| value > 0)
+            })
+            .map(|memory| memory.key("evaluation", &[fields[..4].join(" ").as_bytes()]));
+        if let (Some(memory), Some(key)) = (&self.memory, &key)
+            && let Some(score) = memory.recall::<i32>(key, 0.0, 0.0)
+            && (-29_000..29_000).contains(&score)
+        {
+            return Some(score);
+        }
         let fen = CString::new(fen).ok()?;
         let value = unsafe { (self.evaluate)(fen.as_ptr()) };
-        (-29_000..29_000).contains(&value).then_some(value)
+        let score = (-29_000..29_000).contains(&value).then_some(value)?;
+        if let (Some(memory), Some(key)) = (&self.memory, &key) {
+            memory.remember(key, &score, true, 0.0, 0.0, 0);
+        }
+        Some(score)
     }
 
     pub fn clear(&self) {
@@ -234,6 +272,57 @@ impl Engine {
         } else {
             1
         }
+    }
+
+    pub fn run_cached(
+        &self,
+        game: &Game,
+        hints: &str,
+        limits: Limits<'_>,
+        control: Option<Control>,
+    ) -> Option<Search> {
+        let started = Instant::now();
+        let cancel = control.as_ref().map(|control| control.stop.clone());
+        let stopped = || {
+            cancel
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        };
+        let key = self
+            .memory
+            .as_ref()
+            .filter(|_| limits.nodes == 0 && !stopped())
+            .map(|memory| memory.search_key("search", game, hints, limits));
+        if let (Some(memory), Some(key)) = (&self.memory, &key)
+            && let Some(mut result) = memory.recall::<Search>(key, limits.cap, limits.soft)
+            && result.valid(game, limits)
+            && !stopped()
+        {
+            result.mark_cached();
+            result.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if let Some(callback) = control
+                .as_ref()
+                .and_then(|control| control.progress.as_ref())
+            {
+                let _ = panic::catch_unwind(AssertUnwindSafe(|| callback(result.clone())));
+            }
+            return Some(result);
+        }
+        let result = self.run(&game.root_fen, &game.history, hints, limits, control)?;
+        if let (Some(memory), Some(key)) = (&self.memory, &key)
+            && result.valid(game, limits)
+            && !stopped()
+        {
+            memory.remember(
+                key,
+                &result,
+                result.complete(limits.depth),
+                limits.cap,
+                limits.soft,
+                result.depth,
+            );
+        }
+        Some(result)
     }
 
     pub fn run(
@@ -328,6 +417,48 @@ impl Engine {
 }
 
 impl Search {
+    pub fn complete(&self, depth: i32) -> bool {
+        let depth = if depth == 0 { MAX_DEPTH } else { depth } as u32;
+        self.depth >= depth
+            || (self.score.abs() >= 29_000 && (30_000 - self.score.abs()) as u32 <= self.depth)
+    }
+
+    pub fn valid(&self, game: &Game, limits: Limits<'_>) -> bool {
+        let maximum = if limits.depth == 0 {
+            MAX_DEPTH
+        } else {
+            limits.depth
+        } as u32;
+        let Some(first) = self.variation.first() else {
+            return false;
+        };
+        if self.depth == 0
+            || self.depth > maximum
+            || !(-30_000..=30_000).contains(&self.score)
+            || self.variation.len() > MAX_DEPTH as usize + 32
+            || !self.elapsed_ms.is_finite()
+            || self.elapsed_ms < 0.0
+            || (!limits.roots.is_empty()
+                && !limits.roots.split_whitespace().any(|root| root == first))
+        {
+            return false;
+        }
+        let mut board = game.board.clone();
+        for text in &self.variation {
+            let Some(mv) = legal_uci(&board, text) else {
+                return false;
+            };
+            board.play_unchecked(mv);
+        }
+        true
+    }
+
+    pub fn mark_cached(&mut self) {
+        self.cached = true;
+        self.nodes = 0;
+        self.elapsed_ms = 0.0;
+    }
+
     fn parse(text: &str) -> Option<Search> {
         let mut fields = text.split_ascii_whitespace();
         let score = fields.next()?.parse::<i32>().ok()?;
@@ -352,6 +483,7 @@ impl Search {
             nodes,
             elapsed_ms: (seconds * 100_000.0).round() / 100.0,
             stopped,
+            cached: false,
             variation: fields.map(str::to_owned).collect(),
         })
     }
@@ -399,7 +531,8 @@ mod tests {
 
     fn engine() -> Engine {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../native/build");
-        Engine::load(&directory).expect("run build-native before cargo test")
+        Engine::load_with_memory(&directory, Some(Path::new(":memory:")))
+            .expect("run build-native before cargo test")
     }
 
     fn game(value: serde_json::Value) -> Game {
@@ -609,5 +742,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn persistent_position_memory_reuses_completed_reviews_safely() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../native/build");
+        let path =
+            std::env::temp_dir().join(format!("jellyfish-memory-{}.sqlite3", uuid::Uuid::new_v4()));
+        let game = game(json!({"moves":["e4","e5"]}));
+        let load = || Engine::load_with_memory(&directory, Some(&path)).unwrap();
+        let engine = load();
+        let first = crate::review::review(&engine, &game, "", limits(4), None).unwrap();
+        assert!(!first.best.cached && first.best.nodes > 0);
+        assert_eq!(first.candidates.len(), 5);
+        assert_eq!(first.replies.len(), 5);
+        let second = crate::review::review(&engine, &game, "", limits(4), None).unwrap();
+        assert!(second.best.cached && second.best.nodes == 0);
+        assert!(
+            second
+                .candidates
+                .iter()
+                .chain(&second.replies)
+                .all(|line| line.cached)
+        );
+        assert_eq!(first.best.variation, second.best.variation);
+        drop(engine);
+        let engine = load();
+        let restored = crate::review::review(&engine, &game, "", limits(4), None).unwrap();
+        assert!(restored.best.cached && restored.best.nodes == 0);
+        assert_eq!(first.best.score, restored.best.score);
+        let deeper = crate::review::review(&engine, &game, "", limits(5), None).unwrap();
+        assert!(!deeper.best.cached && deeper.best.nodes > 0);
+        assert_eq!(deeper.best.depth, 5);
+        let restricted = Limits {
+            roots: "g1f3",
+            ..limits(3)
+        };
+        let result = engine.run_cached(&game, "", restricted, None).unwrap();
+        assert_eq!(result.variation[0], "g1f3");
+        assert!(!result.cached);
+        assert!(
+            engine
+                .run_cached(&game, "", restricted, None)
+                .unwrap()
+                .cached
+        );
+        let exact = engine
+            .run_cached(
+                &game,
+                "",
+                Limits {
+                    nodes: 200,
+                    ..limits(8)
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(exact.nodes, 200);
+        assert!(!exact.cached);
+        let cancelled = engine
+            .run_cached(
+                &game,
+                "",
+                restricted,
+                Some(Control {
+                    stop: Arc::new(AtomicBool::new(true)),
+                    progress: None,
+                }),
+            )
+            .unwrap();
+        assert!(!cancelled.cached && cancelled.stopped);
+        drop(engine);
+        std::fs::remove_file(&path).unwrap();
     }
 }

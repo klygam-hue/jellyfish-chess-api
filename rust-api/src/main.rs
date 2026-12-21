@@ -3,6 +3,7 @@
 mod build_native;
 mod engine;
 mod library;
+mod memory;
 mod position;
 mod review;
 mod uci;
@@ -221,17 +222,16 @@ fn respond(
         let variation = variation_json(board, search, usize::MAX)?;
         let mut opponent = board.clone();
         opponent.play_unchecked(legal_uci(board, search.variation.first()?)?);
-        let lines =
-            |position: &Chess, searches: &[Search]| -> Option<Vec<Value>> {
-                searches.iter().map(|line| Some(json!({
+        let lines = |position: &Chess, searches: &[Search]| -> Option<Vec<Value>> {
+            searches.iter().map(|line| Some(json!({
                 "score": score(position, line.score), "depth": line.depth,
                 "variation": variation_json(position, line, review.target_depth as usize)?,
-                "nodes": line.nodes, "elapsed_ms": line.elapsed_ms, "stopped": line.stopped,
+                "nodes": line.nodes, "elapsed_ms": line.elapsed_ms, "stopped": line.stopped, "cached": line.cached,
             }))).collect()
-            };
+        };
         data["search"] = json!({"best_move": variation.first()?, "variation": variation,
             "score": score(board, search.score), "depth": search.depth, "max_depth": max_depth, "nodes": search.nodes,
-            "elapsed_ms": search.elapsed_ms, "stopped": search.stopped,
+            "elapsed_ms": search.elapsed_ms, "stopped": search.stopped, "cached": search.cached,
             "review": {"target_depth": review.target_depth,
                 "candidates": lines(board, &review.candidates)?,
                 "opponent_position": fen(&opponent, EnPassantMode::Legal),
