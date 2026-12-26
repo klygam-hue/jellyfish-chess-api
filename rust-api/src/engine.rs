@@ -21,6 +21,7 @@ use shakmaty::Position;
 
 use crate::{
     memory::PositionMemory,
+    model::{self, Weights},
     position::{Game, legal_uci},
 };
 
@@ -63,8 +64,16 @@ type ParallelSearchFn = unsafe extern "C" fn(
     usize,
 ) -> c_int;
 
+type WeightedCreate = unsafe extern "C" fn(c_int, *const c_int, usize) -> *mut c_void;
+type WeightedEvaluate = unsafe extern "C" fn(*const c_char, *const c_int, usize) -> c_int;
+type EvalFeatures = unsafe extern "C" fn(*const c_char, *mut c_int, usize) -> c_int;
+
 pub struct Engine {
     create: unsafe extern "C" fn(c_int) -> *mut c_void,
+    weighted_create: Option<WeightedCreate>,
+    weighted_evaluate: Option<WeightedEvaluate>,
+    features: Option<EvalFeatures>,
+    weights: Weights,
     destroy: unsafe extern "C" fn(*mut c_void),
     evaluate: unsafe extern "C" fn(*const c_char) -> c_int,
     search: SearchFn,
@@ -149,12 +158,31 @@ impl Drop for ResetControl {
 
 impl Engine {
     pub fn load(directory: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::load_with_memory(directory, None)
+        let directory = directory.canonicalize()?;
+        let weights = model::load(&model::path(&directory))?;
+        Self::load_profile(&directory, None, weights, false)
     }
 
+    pub fn for_training(
+        directory: &Path,
+        weights: Weights,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load_profile(directory, None, weights, true)
+    }
+
+    #[cfg(test)]
     fn load_with_memory(
         directory: &Path,
         memory_path: Option<&Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load_profile(directory, memory_path, model::DEFAULT, false)
+    }
+
+    fn load_profile(
+        directory: &Path,
+        memory_path: Option<&Path>,
+        weights: Weights,
+        training: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let directory = directory.canonicalize()?;
         let manifest: Manifest = serde_json::from_slice(&fs::read(directory.join("build.json"))?)?;
@@ -202,8 +230,34 @@ impl Engine {
                 .filter(|value| *value != 0)
                 .unwrap_or_else(num_cpus::get_physical)
                 .min(available);
+            let weighted_create = library
+                .get::<WeightedCreate>(b"sc_create_weighted\0")
+                .ok()
+                .map(|symbol| *symbol);
+            let weighted_evaluate = library
+                .get::<WeightedEvaluate>(b"sc_evaluate_weighted\0")
+                .ok()
+                .map(|symbol| *symbol);
+            let features = library
+                .get::<EvalFeatures>(b"sc_eval_features\0")
+                .ok()
+                .map(|symbol| *symbol);
+            if (training || weights != model::DEFAULT)
+                && (weighted_create.is_none() || weighted_evaluate.is_none() || features.is_none())
+            {
+                return Err("run build-native to enable evaluation profiles and training".into());
+            }
+            let memory_version = if weights == model::DEFAULT {
+                manifest.binary_sha256
+            } else {
+                format!("{}:{weights:?}", manifest.binary_sha256)
+            };
             Ok(Self {
                 create: *library.get(b"sc_create\0")?,
+                weighted_create,
+                weighted_evaluate,
+                features,
+                weights,
                 destroy: *library.get(b"sc_destroy\0")?,
                 evaluate: *library.get(b"sc_evaluate\0")?,
                 search: *library.get(b"sc_search\0")?,
@@ -220,7 +274,11 @@ impl Engine {
                 },
                 clear: *library.get(b"sc_clear\0")?,
                 handles: Mutex::new(Vec::new()),
-                memory: PositionMemory::open(&directory, &manifest.binary_sha256, memory_path),
+                memory: if training {
+                    None
+                } else {
+                    PositionMemory::open(&directory, &memory_version, memory_path)
+                },
                 _library: library,
             })
         }
@@ -244,12 +302,30 @@ impl Engine {
             return Some(score);
         }
         let fen = CString::new(fen).ok()?;
-        let value = unsafe { (self.evaluate)(fen.as_ptr()) };
+        let value = unsafe {
+            match self
+                .weighted_evaluate
+                .filter(|_| self.weights != model::DEFAULT)
+            {
+                Some(evaluate) => evaluate(fen.as_ptr(), self.weights.as_ptr(), self.weights.len()),
+                None => (self.evaluate)(fen.as_ptr()),
+            }
+        };
         let score = (-29_000..29_000).contains(&value).then_some(value)?;
         if let (Some(memory), Some(key)) = (&self.memory, &key) {
             memory.remember(key, &score, true, 0.0, 0.0, 0);
         }
         Some(score)
+    }
+
+    pub fn evaluation_features(&self, fen: &str) -> Option<(i32, Weights)> {
+        let fen = CString::new(fen).ok()?;
+        let mut features = [0; model::COUNT];
+        let score =
+            unsafe { (self.features?)(fen.as_ptr(), features.as_mut_ptr(), features.len()) };
+        (-29_000..29_000)
+            .contains(&score)
+            .then_some((score, features))
     }
 
     pub fn clear(&self) {
@@ -354,7 +430,17 @@ impl Engine {
         let item = match cached {
             Some(handle) => handle,
             None => CachedHandle {
-                raw: NonNull::new(unsafe { (self.create)(limits.hash_mb) })?,
+                raw: NonNull::new(unsafe {
+                    match self
+                        .weighted_create
+                        .filter(|_| self.weights != model::DEFAULT)
+                    {
+                        Some(create) => {
+                            create(limits.hash_mb, self.weights.as_ptr(), self.weights.len())
+                        }
+                        None => (self.create)(limits.hash_mb),
+                    }
+                })?,
                 hash_mb: limits.hash_mb,
             },
         };
@@ -814,5 +900,39 @@ mod tests {
         assert!(!cancelled.cached && cancelled.stopped);
         drop(engine);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn trained_profile_changes_native_evaluation_and_search() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../native/build");
+        let baseline = Engine::for_training(&directory, model::DEFAULT).unwrap();
+        let game =
+            game(json!({"fen":"rnbqkb1r/pppppppp/5n2/8/2B1P3/8/PPPP1PPP/RNBQK1NR w KQkq - 1 3"}));
+        let (score, features) = baseline.evaluation_features(&game.root_fen).unwrap();
+        assert_eq!(baseline.evaluate(&game.root_fen), Some(score));
+        let mut weights = [0; model::COUNT];
+        let (i, _) = features
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, value)| value.abs())
+            .unwrap();
+        weights[i] = 40;
+        let candidate = Engine::for_training(&directory, weights).unwrap();
+        let adjusted = candidate.evaluate(&game.root_fen).unwrap();
+        assert_ne!(score, adjusted);
+        assert!((f64::from(adjusted - score) - f64::from(features[i]) / 60.0).abs() <= 1.0);
+        let stopped = candidate
+            .run(
+                &game.root_fen,
+                "",
+                "",
+                limits(8),
+                Some(Control {
+                    stop: Arc::new(AtomicBool::new(true)),
+                    progress: None,
+                }),
+            )
+            .unwrap();
+        assert_eq!((stopped.depth, stopped.score), (0, adjusted));
     }
 }

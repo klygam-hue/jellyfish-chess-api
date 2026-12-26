@@ -26,6 +26,16 @@ cargo run --locked --release --manifest-path rust-api/Cargo.toml -- import --fil
 
 In a UCI-compatible chess program, use the built executable with the `uci` argument. Windows users can select `uci.bat` when their chess program accepts batch launchers. For deep searches, the default is one worker per physical core, up to 64 and within the process CPU limits. Use `JELLYFISH_SEARCH_THREADS` for the HTTP server, the UCI `Threads` option, or `--threads N` for terminal play and analysis. Exact node limits use one worker. Normal finite searches include the continuation review. UCI infinite and exact-node searches retain their original search behavior.
 
+## Self-play training
+
+```sh
+cargo run --locked --release --manifest-path rust-api/Cargo.toml -- train --games 24 --pairs 24 --nodes 20000 --rounds 1
+```
+
+Training learns eight weights for pawn structure, piece placement, mobility, and king safety in the middlegame and endgame. Each round generates positions in self-play, fits an evaluation candidate to the engine's search scores and finished game outcomes, then plays a separate match against the active profile. Both profiles use equal node budgets. Each validation opening is played twice with reversed colors. Games that reach the ply cap are reported as unfinished. A candidate is promoted only with at least half the pairs completed, at least 55% of the finished-game points, and a one-sided paired sign-test result of `p <= 0.05`.
+
+The last line of each round is a JSON report. Accepted profiles are saved to `data/evaluation.sqlite3` and loaded when Jellyfish next starts. Cached analyses are isolated by evaluation profile. `JELLYFISH_TRAINING_DB` sets a separate database path. Use `train --help` for the node budget, game count, seed, and other settings. The match measures the candidate against the current Jellyfish profile.
+
 ## Requests
 
 | Method and path | Response |

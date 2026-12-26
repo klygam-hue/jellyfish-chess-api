@@ -157,12 +157,44 @@ namespace jellyfish
         return score;
     }
 
+    enum EvalTerm { MATERIAL, PAWNS, PLACEMENT, MOBILITY, KING, TERM_COUNT };
+    constexpr size_t WEIGHT_COUNT = 2 * (TERM_COUNT - 1);
+    using Weights = std::array<int, WEIGHT_COUNT>;
+
+    struct Tapered
+    {
+        int mg = 0, eg = 0;
+    };
+
+    struct Evaluation
+    {
+        std::array<Tapered, TERM_COUNT> terms{};
+        int phase = 0, ending = 0, sign = 1;
+
+        int feature(size_t index) const
+        {
+            const auto term = terms[1 + index / 2];
+            return index % 2 == 0 ? term.mg * phase : term.eg * (24 - phase);
+        }
+
+        int score(const Weights &weights) const
+        {
+            int numerator = 100 * (terms[MATERIAL].mg * phase + terms[MATERIAL].eg * (24 - phase));
+            for (size_t i = 0; i < WEIGHT_COUNT; ++i)
+                numerator += (100 + weights[i]) * feature(i);
+            constexpr int denominator = 2400;
+            const int tapered = numerator >= 0 ? numerator / denominator : -((-numerator + denominator - 1) / denominator);
+            return sign * (tapered + ending) + 10;
+        }
+    };
+
     struct SideTerms
     {
         Color color;
         Bitboard occupied, mobility_mask, attacked;
         uint64_t pawns, enemy_pawns;
-        int mg = 0, eg = 0, phase = 0;
+        std::array<Tapered, TERM_COUNT> terms{};
+        int phase = 0;
 
         template<PieceType::underlying role>
         void add(const Board &board)
@@ -171,53 +203,57 @@ namespace jellyfish
             auto pieces = board.pieces(PieceType(role), color);
             const int count = pieces.count();
             phase += PHASE[pt] * count;
-            mg += MG[pt] * count;
-            eg += EG[pt] * count;
+            terms[MATERIAL].mg += MG[pt] * count;
+            terms[MATERIAL].eg += EG[pt] * count;
             if constexpr (pt == 2)
             {
                 if (count >= 2)
                 {
-                    mg += 30;
-                    eg += 45;
+                    terms[PLACEMENT].mg += 30;
+                    terms[PLACEMENT].eg += 45;
                 }
             }
             while (pieces)
             {
                 const Square sq = pieces.pop();
                 const int s = sq.index(), relative = color == Color::WHITE ? s : s ^ 56;
-                mg += tables.mg[pt][relative];
-                eg += tables.eg[pt][relative];
+                terms[PLACEMENT].mg += tables.mg[pt][relative];
+                terms[PLACEMENT].eg += tables.eg[pt][relative];
                 const Bitboard a = pt == 1 ? attacks::knight(sq) : pt == 2 ? attacks::bishop(sq, occupied)
                                                          : pt == 3   ? attacks::rook(sq, occupied)
                                                                      : attacks::queen(sq, occupied);
                 attacked |= a;
                 const int mobility = (a & mobility_mask).count();
-                mg += mobility * (pt <= 2 ? 4 : 2);
-                eg += mobility * 3;
+                terms[MOBILITY].mg += mobility * (pt <= 2 ? 4 : 2);
+                terms[MOBILITY].eg += mobility * 3;
                 if constexpr (pt == 1)
                 {
                     if (relative / 8 >= 3 && relative / 8 <= 5 && (pawns & attacks::pawn(~color, sq).getBits())
                         && !(enemy_pawns & tables.passed[int(color)][s] & ~tables.files[s % 8]))
                     {
-                        mg += 22;
-                        eg += 10;
+                        terms[PLACEMENT].mg += 22;
+                        terms[PLACEMENT].eg += 10;
                     }
                 }
                 if constexpr (pt == 3)
                 {
                     if (!(pawns & tables.files[s % 8]))
                     {
-                        mg += enemy_pawns & tables.files[s % 8] ? 12 : 25;
-                        eg += 10;
+                        terms[PLACEMENT].mg += enemy_pawns & tables.files[s % 8] ? 12 : 25;
+                        terms[PLACEMENT].eg += 10;
                     }
                 }
             }
         }
     };
 
-    int evaluate(const Board &board, const PawnScore &pawn_score)
+    Evaluation evaluate_terms(const Board &board, const PawnScore &pawn_score)
     {
-        int mg = pawn_score.mg, eg = pawn_score.eg, phase = 0;
+        Evaluation result;
+        result.sign = board.sideToMove() == Color::WHITE ? 1 : -1;
+        const int pawn_difference = board.pieces(PieceType::PAWN, Color::WHITE).count() - board.pieces(PieceType::PAWN, Color::BLACK).count();
+        result.terms[MATERIAL] = {MG[0] * pawn_difference, EG[0] * pawn_difference};
+        result.terms[PAWNS] = {pawn_score.mg - result.terms[MATERIAL].mg, pawn_score.eg - result.terms[MATERIAL].eg};
         const auto occupied = board.occ();
         Bitboard attacked[2]{}, king_ring[2]{};
         for (int ci = 0; ci < 2; ++ci)
@@ -237,25 +273,26 @@ namespace jellyfish
             terms.add<PieceType::ROOK>(board);
             terms.add<PieceType::QUEEN>(board);
             const int relative_king = ci == 0 ? king.index() : king.index() ^ 56;
-            terms.mg += tables.mg[5][relative_king];
-            terms.eg += tables.eg[5][relative_king];
-            terms.mg += 12 * popcount(pawns & tables.shelter[ci][king.index()]);
+            terms.terms[KING].mg += tables.mg[5][relative_king];
+            terms.terms[KING].eg += tables.eg[5][relative_king];
+            terms.terms[KING].mg += 12 * popcount(pawns & tables.shelter[ci][king.index()]);
             auto blocked = Bitboard(pawn_score.passed[ci] & (ci == 0 ? enemy >> 8 : enemy << 8));
             while (blocked)
             {
                 const int square = blocked.pop();
-                terms.eg -= 4 * ((ci == 0 ? square : square ^ 56) / 8);
+                terms.terms[PAWNS].eg -= 4 * ((ci == 0 ? square : square ^ 56) / 8);
             }
             attacked[ci] = terms.attacked;
             const int sign = ci == 0 ? 1 : -1;
-            mg += sign * terms.mg;
-            eg += sign * terms.eg;
-            phase += terms.phase;
+            for (size_t i = 0; i < TERM_COUNT; ++i)
+            {
+                result.terms[i].mg += sign * terms.terms[i].mg;
+                result.terms[i].eg += sign * terms.terms[i].eg;
+            }
+            result.phase += terms.phase;
         }
-        mg += 9 * ((king_ring[1] & attacked[0]).count() - (king_ring[0] & attacked[1]).count());
-        phase = std::min(24, phase);
-        int numerator = mg * phase + eg * (24 - phase);
-        int score = numerator >= 0 ? numerator / 24 : -((-numerator + 23) / 24);
+        result.terms[KING].mg += 9 * ((king_ring[1] & attacked[0]).count() - (king_ring[0] & attacked[1]).count());
+        result.phase = std::min(24, result.phase);
         if (occupied.count() == 3)
         {
             const auto majors = board.pieces(PieceType::ROOK) | board.pieces(PieceType::QUEEN);
@@ -266,16 +303,30 @@ namespace jellyfish
                 const int file = enemy.index() % 8, rank = enemy.index() / 8;
                 const int edge = std::min({file, 7 - file, rank, 7 - rank});
                 const int bonus = 40 * (3 - edge) + 16 * (7 - Square::distance(friendly, enemy));
-                score += attacker == Color::WHITE ? bonus : -bonus;
+                result.ending = attacker == Color::WHITE ? bonus : -bonus;
             }
         }
-        return (board.sideToMove() == Color::WHITE ? score : -score) + 10;
+        return result;
     }
 
-    int evaluate(const Board &board)
+    Evaluation evaluate_terms(const Board &board)
     {
-        return evaluate(board, evaluate_pawns(board.pieces(PieceType::PAWN, Color::WHITE).getBits(),
-                                              board.pieces(PieceType::PAWN, Color::BLACK).getBits()));
+        return evaluate_terms(board, evaluate_pawns(board.pieces(PieceType::PAWN, Color::WHITE).getBits(),
+                                                    board.pieces(PieceType::PAWN, Color::BLACK).getBits()));
+    }
+
+    Weights read_weights(const int *data, size_t count)
+    {
+        if (!data || count != WEIGHT_COUNT)
+            throw std::invalid_argument("Invalid evaluation weights");
+        Weights weights;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (data[i] < -40 || data[i] > 40)
+                throw std::invalid_argument("Evaluation weight out of range");
+            weights[i] = data[i];
+        }
+        return weights;
     }
 
     Board load_board(const char *fen)
@@ -402,6 +453,7 @@ namespace jellyfish
     {
         std::unique_ptr<Cache> storage;
         Cache *tt = nullptr;
+        const Weights weights;
         Board board;
         uint64_t nodes = 0, max_nodes = 0, signature = 0;
         std::array<std::vector<Move>, MAX_PLY + 2> pv;
@@ -423,8 +475,8 @@ namespace jellyfish
         bool selective = true;
         const std::atomic<bool> *done = nullptr;
 
-        explicit Engine(int mb) { resize(mb); }
-        explicit Engine(Cache &cache) : tt(&cache) {}
+        explicit Engine(int mb, Weights weights = {}) : weights(weights) { resize(mb); }
+        explicit Engine(Cache &cache, Weights weights) : tt(&cache), weights(weights) {}
         void resize(int mb)
         {
             storage = std::make_unique<Cache>(mb);
@@ -477,7 +529,7 @@ namespace jellyfish
             auto &pawns = pawn_cache[(pawn_key ^ (pawn_key >> 32)) & (pawn_cache.size() - 1)];
             if (pawns.white != white || pawns.black != black)
                 pawns = {white, black, evaluate_pawns(white, black)};
-            const int score = evaluate(board, pawns.score);
+            const int score = evaluate_terms(board, pawns.score).score(weights);
             entry = {hash, score};
             return score;
         }
@@ -830,7 +882,7 @@ namespace jellyfish
                                                           {
                                                               try
                                                               {
-                                                                  Engine assistant(*cache);
+                                                                  Engine assistant(*cache, weights);
                                                                   assistant.done = &team.done;
                                                                   team.results[i] = assistant.search(fen, moves, restricted, hints, seconds,
                                                                                                      0, depth_limit, 0, nullptr, nullptr, use_lmr, start, 1, i + 1);
@@ -1003,12 +1055,35 @@ SC_API int sc_evaluate(const char *fen)
 {
     try
     {
-        return jellyfish::evaluate(jellyfish::load_board(fen));
+        return jellyfish::evaluate_terms(jellyfish::load_board(fen)).score({});
     }
     catch (...)
     {
         return 1000000;
     }
+}
+SC_API void *sc_create_weighted(int mb, const int *weights, size_t size)
+{
+    try { return new jellyfish::Engine(mb, jellyfish::read_weights(weights, size)); }
+    catch (...) { return nullptr; }
+}
+SC_API int sc_evaluate_weighted(const char *fen, const int *weights, size_t size)
+{
+    try { return jellyfish::evaluate_terms(jellyfish::load_board(fen)).score(jellyfish::read_weights(weights, size)); }
+    catch (...) { return 1000000; }
+}
+SC_API int sc_eval_features(const char *fen, int *features, size_t size)
+{
+    try
+    {
+        if (!features || size != jellyfish::WEIGHT_COUNT)
+            return 1000000;
+        const auto eval = jellyfish::evaluate_terms(jellyfish::load_board(fen));
+        for (size_t i = 0; i < size; ++i)
+            features[i] = eval.sign * eval.feature(i);
+        return eval.score({});
+    }
+    catch (...) { return 1000000; }
 }
 SC_API int sc_legal(const char *fen, char *dest, size_t size)
 {

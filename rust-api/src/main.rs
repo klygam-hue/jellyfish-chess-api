@@ -4,8 +4,10 @@ mod build_native;
 mod engine;
 mod library;
 mod memory;
+mod model;
 mod position;
 mod review;
+mod training;
 mod uci;
 
 use std::{
@@ -421,6 +423,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return build_native::run(&root.map_or_else(env::current_dir, Ok)?, tune_native);
     }
+    if entry.peek().is_some_and(|command| command == "train") {
+        entry.next();
+        return training::run(&engine_directory(), entry);
+    }
     if let Some(command) = entry
         .peek()
         .filter(|command| {
@@ -447,7 +453,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "-h" | "--help" => {
                 println!("Usage: jellyfish-api [--host IP] [--port PORT] [--engine-dir DIRECTORY]");
                 println!(
-                    "       jellyfish-api <uci|play|analyze|import|book|build-native> [options]"
+                    "       jellyfish-api <uci|play|analyze|import|book|train|build-native> [options]"
                 );
                 return Ok(());
             }
