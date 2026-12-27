@@ -273,7 +273,7 @@ fn calculate(
     };
     let roots = alternatives(game, limits.roots);
     let primary_cap = if limits.cap > 0.0 && !roots.is_empty() && limits.nodes == 0 {
-        limits.cap * 0.55
+        limits.cap * if limits.cap < 1.0 { 0.80 } else { 0.70 }
     } else {
         limits.cap
     };

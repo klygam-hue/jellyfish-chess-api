@@ -465,6 +465,18 @@ namespace jellyfish
         std::vector<PawnEntry> pawn_cache = std::vector<PawnEntry>(4096);
         Movelist promotion_moves;
         int history[2][64][64]{};
+        struct OrderingEntry
+        {
+            uint64_t position = 0;
+            Move move{Move::NO_MOVE};
+        };
+        std::vector<OrderingEntry> ordering = std::vector<OrderingEntry>(65536);
+
+        void update_history(Move move, int bonus)
+        {
+            int &value = history[int(board.sideToMove())][move.from().index()][move.to().index()];
+            value += bonus - value * std::abs(bonus) / 16384;
+        }
         Movelist roots;
         Move root_preference{Move::NO_MOVE};
         std::unordered_map<uint16_t, int> book;
@@ -664,7 +676,7 @@ namespace jellyfish
             }
             return alpha;
         }
-        int negamax(int depth, int alpha, int beta, int ply)
+        int negamax(int depth, int alpha, int beta, int ply, bool allow_null = true)
         {
             if (depth <= 0)
                 return quiescence(alpha, beta, ply, 0);
@@ -690,6 +702,35 @@ namespace jellyfish
                 return 0;
             if (ply >= MAX_PLY - 1)
                 return static_score();
+            const bool scout = beta == alpha + 1;
+            const bool prune = selective && ply > 0 && scout && !checked &&
+                               std::abs(beta) < MATE_THRESHOLD && board.halfMoveClock() < 90 &&
+                               board.occ().count() > 8 && board.hasNonPawnMaterial(board.sideToMove());
+            const int evaluation = prune ? static_score() : 0;
+            if (prune && depth <= 6 && evaluation >= beta + 100 * depth)
+                return evaluation;
+            if (prune && allow_null && depth >= 4 && evaluation >= beta)
+            {
+                const auto saved = signature;
+                board.makeNullMove();
+                signature = mix(board.hash()) ^ 0x43fc2136e96a561bULL;
+                const int reduction = 3 + depth / 4 + std::min(2, (evaluation - beta) / 200);
+                int bound;
+                try
+                {
+                    bound = -negamax(depth - reduction, -beta, 1 - beta, ply + 1, false);
+                }
+                catch (...)
+                {
+                    board.unmakeNullMove();
+                    signature = saved;
+                    throw;
+                }
+                board.unmakeNullMove();
+                signature = saved;
+                if (bound >= beta && bound < MATE_THRESHOLD)
+                    return bound;
+            }
             const bool restricted_root = ply == 0 && roots.size() != moves.size();
             if (ply == 0)
                 moves = roots;
@@ -697,6 +738,9 @@ namespace jellyfish
             Move tt_move(Move::NO_MOVE);
             if (entry.depth >= 0 && std::find(moves.begin(), moves.end(), entry.move) != moves.end())
                 tt_move = entry.move;
+            auto &hint = ordering[board.hash() & (ordering.size() - 1)];
+            if (!tt_move.move() && hint.position == board.hash())
+                tt_move = hint.move;
             auto &ranked = ranked_lists[ply];
             rank_moves(moves, ply == 0 && root_preference.move() ? root_preference : tt_move, ply, ranked);
             const auto end = ranked.begin() + moves.size();
@@ -713,7 +757,15 @@ namespace jellyfish
                     std::sort(ranked.begin() + 1, end, std::greater<uint64_t>());
                 const Move m{static_cast<uint16_t>(ranked[index])};
                 bool quiet = !board.isCapture(m) && m.typeOf() != Move::PROMOTION;
+                const bool late_quiet = quiet && !checked && m != killers[ply][0] && m != killers[ply][1];
                 const auto previous = push(m);
+                const bool gives_check = board.inCheck();
+                if (prune && late_quiet && !gives_check && best > -MATE_THRESHOLD && depth <= 3 &&
+                    index >= 3 + depth * depth && evaluation + 120 * depth <= alpha)
+                {
+                    pop(m, previous);
+                    continue;
+                }
                 int score;
                 try
                 {
@@ -721,7 +773,12 @@ namespace jellyfish
                         score = -negamax(depth - 1, -beta, -alpha, ply + 1);
                     else
                     {
-                        int reduction = selective && depth >= 3 && index >= 4 && quiet && !checked && !board.inCheck() && beta - alpha == 1 && m != killers[ply][0] && m != killers[ply][1];
+                        int reduction = 0;
+                        if (selective && depth >= 3 && index >= 3 && late_quiet && !gives_check && ply > 0)
+                        {
+                            reduction = 1 + (index >= 7 && depth >= 5) + (index >= 14 && depth >= 7)
+                                        + (index >= 24 && depth >= 10) - !scout;
+                        }
                         score = -negamax(depth - 1 - reduction, -alpha - 1, -alpha, ply + 1);
                         if (reduction && score > alpha)
                             score = -negamax(depth - 1, -alpha - 1, -alpha, ply + 1);
@@ -754,14 +811,22 @@ namespace jellyfish
                             killers[ply][1] = killers[ply][0];
                             killers[ply][0] = m;
                         }
-                        int &h = history[int(board.sideToMove())][m.from().index()][m.to().index()];
-                        h = std::min(200000, h + depth * depth);
+                        const int bonus = std::min(1500, 24 * depth * depth);
+                        update_history(m, bonus);
+                        for (int earlier = 0; earlier < index; ++earlier)
+                        {
+                            const Move failed{static_cast<uint16_t>(ranked[earlier])};
+                            if (failed.typeOf() != Move::PROMOTION && !board.isCapture(failed))
+                                update_history(failed, -bonus / 2);
+                        }
                     }
                     break;
                 }
             }
             int bound = best <= original_alpha ? UPPER : best >= beta ? LOWER
                                                                       : EXACT;
+            if (!restricted_root && bound != UPPER)
+                hint = {board.hash(), best_move};
             if (!restricted_root && depth >= entry.depth)
                 tt->write(hash, pack(best, ply), depth, bound, best_move);
             return best;
@@ -863,7 +928,7 @@ namespace jellyfish
             Result best{static_score(), 0, 0, false, {roots.front()}};
             int stable = 0;
             const int ceiling = depth_limit == 0 ? MAX_PLY - 1 : depth_limit;
-            const bool parallel = workers > 1 && ceiling >= 6 && !node_limit && roots.size() > 1 && (seconds == 0 || seconds >= 0.12);
+            const bool parallel = workers > 1 && ceiling >= 6 && !node_limit && roots.size() > 1 && (seconds == 0 || seconds >= 0.05);
             Helpers team(parallel ? workers - 1 : 0);
             for (int depth = helper ? 2 + helper % 2 : 1; depth <= ceiling; ++depth)
             {
@@ -998,7 +1063,9 @@ SC_API int sc_resize(void *engine, int mb)
 }
 SC_API void sc_clear(void *engine)
 {
-    static_cast<jellyfish::Engine *>(engine)->tt->clear();
+    auto &core = *static_cast<jellyfish::Engine *>(engine);
+    core.tt->clear();
+    std::fill(core.ordering.begin(), core.ordering.end(), jellyfish::Engine::OrderingEntry{});
 }
 SC_API int sc_search_parallel(void *engine, const char *fen, const char *moves, const char *roots,
                               const char *hints, double seconds, double soft, int depth, uint64_t nodes,
