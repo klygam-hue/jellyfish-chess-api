@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 pub const COUNT: usize = 8;
 pub type Weights = [i32; COUNT];
 pub const DEFAULT: Weights = [0; COUNT];
-const SCHEMA: &str = "tapered-v1";
+const SCHEMA: &str = "akimbo-1-residual-v1";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn path(native: &Path) -> PathBuf {

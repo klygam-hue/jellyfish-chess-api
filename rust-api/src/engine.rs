@@ -217,6 +217,12 @@ impl Engine {
             if abi() != 1 {
                 return Err("unsupported native engine ABI".into());
             }
+            let network = include_bytes!("../../native/vendor/akimbo-v1.bin");
+            let install = library
+                .get::<unsafe extern "C" fn(*const u8, usize) -> c_int>(b"sc_install_network\0")?;
+            if install(network.as_ptr(), network.len()) != 1 {
+                return Err("failed to load evaluation network".into());
+            }
             let parallel_search = library
                 .get::<ParallelSearchFn>(b"sc_search_parallel\0")
                 .ok()
@@ -247,10 +253,11 @@ impl Engine {
             {
                 return Err("run build-native to enable evaluation profiles and training".into());
             }
+            let network_hash = format!("{:x}", Sha256::digest(network));
             let memory_version = if weights == model::DEFAULT {
-                manifest.binary_sha256
+                format!("{}:{network_hash}", manifest.binary_sha256)
             } else {
-                format!("{}:{weights:?}", manifest.binary_sha256)
+                format!("{}:{network_hash}:{weights:?}", manifest.binary_sha256)
             };
             Ok(Self {
                 create: *library.get(b"sc_create\0")?,
@@ -900,6 +907,29 @@ mod tests {
         assert!(!cancelled.cached && cancelled.stopped);
         drop(engine);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn incremental_network_matches_reference() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../native/build");
+        let engine = Engine::for_training(&directory, model::DEFAULT).unwrap();
+        for (fen, expected) in [
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                105,
+            ),
+            (
+                "rnbqkbnr/pppppppp/8/8/8/6P1/PPPPPP1P/RNBQKBNR b KQkq - 0 1",
+                47,
+            ),
+            (
+                "rnbqkbnr/pp1ppppp/8/2p5/8/6P1/PPPPPP1P/RNBQKBNR w KQkq - 0 2",
+                52,
+            ),
+        ] {
+            assert_eq!(engine.evaluate(fen), Some(expected));
+            assert_eq!(engine.evaluation_features(fen).unwrap().0, expected);
+        }
     }
 
     #[test]

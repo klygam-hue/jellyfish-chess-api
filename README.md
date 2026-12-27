@@ -2,6 +2,8 @@
 
 jellyfish is a chess engine with terminal play, UCI support, and a stateless HTTP/JSON API. Rust handles the interface, position history, and legal-move validation. The native C++ search shares its transposition table across workers. An analysis request can return the position's evaluation, a strategic goal, and the best move with the corresponding line, plus a review of up to five candidate moves and five opposing replies.
 
+Jellyfish uses its own search with an incremental neural evaluator. The executable embeds the [Akimbo 1.0.0 weights](THIRD_PARTY.md) and updates the hidden layer for changed pieces from each king's perspective. Positions with at most three pieces use the classical evaluator. Rebuild both the executable and native library when upgrading.
+
 ## Run locally
 
 Install Rust and a C compiler for the bundled SQLite library, plus a C++17 compiler for the engine. Run these commands from the repository root.
@@ -30,7 +32,7 @@ In a UCI-compatible chess program, use the built executable with the `uci` argum
 
 The [monthly workflow](.github/workflows/monthly.yml) runs at 06:17 Europe/Paris on the first day of each month. The first deployment also runs the workflow. Use **Actions → Monthly Jellyfish release → Run workflow** on main to retry. An existing published tag such as v2027.01 skips that month.
 
-Each build restores the last accepted evaluation from the previous monthly release, runs the test suite, plays 48 training games and checks the candidate over 24 opening pairs. The Windows x64 ZIP includes the current validated evaluation. When the candidate misses the promotion threshold, the release notes identify the retained evaluation. Each release includes a training report and SHA-256 checksums. The packaging script tests a forced mate using the extracted archive before publication.
+Each build restores the last compatible accepted evaluation from the previous monthly release, runs the test suite, plays 48 training games and checks the candidate over 24 opening pairs. The Windows x64 ZIP includes the current validated evaluation. When the candidate misses the promotion threshold, the release notes identify the retained evaluation. Each release includes a training report and SHA-256 checksums. The packaging script tests a forced mate using the extracted archive before publication.
 
 ## Self-play training
 
@@ -38,7 +40,7 @@ Each build restores the last accepted evaluation from the previous monthly relea
 cargo run --locked --release --manifest-path rust-api/Cargo.toml -- train --games 24 --pairs 24 --nodes 20000 --rounds 1
 ```
 
-Training learns eight weights for pawn structure, piece placement, mobility, and king safety in the middlegame and endgame. Each round generates positions in self-play, fits an evaluation candidate to the engine's search scores and finished game outcomes, then plays a separate match against the active profile. Both profiles use equal node budgets. Each validation opening is played twice with reversed colors. Games that reach the ply cap are reported as unfinished. A candidate is promoted only with at least half the pairs completed, at least 55% of the finished-game points, and a one-sided paired sign-test result of `p <= 0.05`.
+The network stays fixed. Training learns eight additive corrections for pawn structure, piece placement, mobility, and king safety in the middlegame and endgame. Each round generates positions in self-play, fits an evaluation candidate to the engine's search scores and finished game outcomes, then plays a separate match against the active profile. Both profiles use equal node budgets. Each validation opening is played twice with reversed colors. Games that reach the ply cap are reported as unfinished. A candidate is promoted only with at least half the pairs completed, at least 55% of the finished-game points, and a one-sided paired sign-test result of `p <= 0.05`.
 
 The last line of each round is a JSON report. Accepted profiles are saved to `data/evaluation.sqlite3` and loaded when Jellyfish next starts. Cached analyses are isolated by evaluation profile. `JELLYFISH_TRAINING_DB` sets a separate database path. Use `train --help` for the node budget, game count, seed, and other settings. The match measures the candidate against the current Jellyfish profile.
 
@@ -104,7 +106,7 @@ Errors include `request_id` and an `error` object containing `code` and `message
 
 ## Position memory
 
-jellyfish keeps evaluated positions and completed search/review results in `data/position-memory.sqlite3`. The same position, repetition history, strategic hints, root restrictions, and search depth can reuse an earlier result when the previous calculation meets the requested depth or time budget. A deeper search or a longer time budget can calculate new results. Cached principal variations are checked for legal moves before use. The memory is versioned by the native engine checksum, so a rebuilt engine does not reuse obsolete scores. The database is bounded to approximately 50,000 records and is created automatically. Set `JELLYFISH_MEMORY_PATH` to an alternative database path or `:memory:` for session-only memory. If persistent storage is unavailable, the engine can continue with an in-memory cache.
+jellyfish keeps evaluated positions and completed search/review results in `data/position-memory.sqlite3`. The same position, repetition history, strategic hints, root restrictions, and search depth can reuse an earlier result when the previous calculation meets the requested depth or time budget. A deeper search or a longer time budget can calculate new results. Cached principal variations are checked for legal moves before use. The memory is versioned by the engine checksum, network checksum and active corrections, so a rebuilt engine does not reuse obsolete scores. The database is bounded to approximately 50,000 records and is created automatically. Set `JELLYFISH_MEMORY_PATH` to an alternative database path or `:memory:` for session-only memory. If persistent storage is unavailable, the engine can continue with an in-memory cache.
 
 The API and terminal JSON include `cached` on the main search and reviewed lines. A completely reused analysis reports zero newly searched nodes. Exact-node and infinite UCI searches retain direct search semantics. The native transposition table continues to cache positions within searches.
 

@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -329,6 +330,101 @@ namespace jellyfish
         return weights;
     }
 
+    namespace neural
+    {
+        constexpr int width = 1024;
+        using Layer = std::array<int16_t, width>;
+        struct alignas(64) Network
+        {
+            Layer input[4 * 768];
+            Layer bias;
+            Layer output[2];
+            int16_t offset;
+        };
+        static_assert(sizeof(Network) == 6297664);
+        std::once_flag initialized;
+        Network network;
+        std::atomic<bool> enabled{false};
+
+        struct alignas(64) Perspective
+        {
+            Layer hidden;
+            uint64_t previous[12]{};
+            bool ready = false;
+        };
+
+        struct Cache
+        {
+            Perspective state[2][8];
+
+            const Layer &update(const Board &board, int side)
+            {
+                const int vertical = side * 56;
+                const int king = board.kingSq(Color(side)).index() ^ vertical;
+                const bool mirror = (king & 7) >= 4;
+                const int flip = vertical ^ (mirror ? 7 : 0);
+                const int home = king ^ (mirror ? 7 : 0);
+                const int bucket = home >= 16 ? 3 : home >= 8 ? 2 : home / 2;
+                auto &entry = state[side][bucket + 4 * mirror];
+                if (!entry.ready)
+                {
+                    entry.hidden = network.bias;
+                    entry.ready = true;
+                }
+                for (int piece = 0; piece < 12; ++piece)
+                {
+                    const auto bits = board.pieces(PieceType(static_cast<PieceType::underlying>(piece % 6)), Color(piece / 6)).getBits();
+                    auto changed = Bitboard(bits ^ entry.previous[piece]);
+                    if (!changed)
+                        continue;
+                    entry.previous[piece] = bits;
+                    const int base = bucket * 768 + ((piece / 6) ^ side) * 384 + (piece % 6) * 64;
+                    while (changed)
+                    {
+                        const int square = changed.pop();
+                        const auto &row = network.input[base + (square ^ flip)];
+                        if (bits & (1ULL << square))
+                            for (int i = 0; i < width; ++i)
+                                entry.hidden[i] += row[i];
+                        else
+                            for (int i = 0; i < width; ++i)
+                                entry.hidden[i] -= row[i];
+                    }
+                }
+                return entry.hidden;
+            }
+        };
+
+        int dot(const Layer &layer, const Layer &weights)
+        {
+            int sum = 0;
+            for (int i = 0; i < width; ++i)
+            {
+                const int activation = std::clamp<int>(layer[i], 0, 255);
+                sum += activation * activation * weights[i];
+            }
+            return sum;
+        }
+
+        int score(const Board &board)
+        {
+            thread_local Cache cache{};
+            const int us = int(board.sideToMove());
+            const int sum = dot(cache.update(board, us), network.output[0]) +
+                            dot(cache.update(board, us ^ 1), network.output[1]);
+            const int value = (sum / 255 + network.offset) * 400LL / (255 * 64);
+            return std::clamp(value, -20000, 20000);
+        }
+    }
+
+    int position_score(const Board &board, const Evaluation &terms, const Weights &weights)
+    {
+        if (!neural::enabled.load(std::memory_order_acquire) || board.occ().count() <= 3)
+            return terms.score(weights);
+        return neural::score(board) + terms.score(weights) - terms.score({});
+    }
+
+
     Board load_board(const char *fen)
     {
         Board board;
@@ -535,13 +631,19 @@ namespace jellyfish
             auto &entry = evaluations[hash & (evaluations.size() - 1)];
             if (entry.key == hash && entry.score != INF)
                 return entry.score;
+            if (neural::enabled.load(std::memory_order_acquire) && weights == Weights{} && board.occ().count() > 3)
+            {
+                const int score = neural::score(board);
+                entry = {hash, score};
+                return score;
+            }
             const auto white = board.pieces(PieceType::PAWN, Color::WHITE).getBits();
             const auto black = board.pieces(PieceType::PAWN, Color::BLACK).getBits();
             const auto pawn_key = (white * 0x9e3779b97f4a7c15ULL) ^ (black * 0xd6e8feb86659fd93ULL);
             auto &pawns = pawn_cache[(pawn_key ^ (pawn_key >> 32)) & (pawn_cache.size() - 1)];
             if (pawns.white != white || pawns.black != black)
                 pawns = {white, black, evaluate_pawns(white, black)};
-            const int score = evaluate_terms(board, pawns.score).score(weights);
+            const int score = position_score(board, evaluate_terms(board, pawns.score), weights);
             entry = {hash, score};
             return score;
         }
@@ -555,6 +657,48 @@ namespace jellyfish
             return value >= MATE_THRESHOLD ? value - ply : value <= -MATE_THRESHOLD ? value + ply
                                                                                     : value;
         }
+        bool losing_capture(Move m) const
+        {
+            if (m.typeOf() != Move::NORMAL)
+                return false;
+            const Square target = m.to();
+            int balance = MG[int(board.at<PieceType>(target))] - MG[int(board.at<PieceType>(m.from()))];
+            if (balance >= 0)
+                return false;
+            auto occupied = board.occ();
+            occupied.clear(m.from().index());
+            const Color us = board.sideToMove();
+            Color side = ~us;
+            const auto fixed = (attacks::pawn(Color::BLACK, target) & board.pieces(PieceType::PAWN, Color::WHITE)) |
+                               (attacks::pawn(Color::WHITE, target) & board.pieces(PieceType::PAWN, Color::BLACK)) |
+                               (attacks::knight(target) & board.pieces(PieceType::KNIGHT)) |
+                               (attacks::king(target) & board.pieces(PieceType::KING));
+            const auto diagonal = board.pieces(PieceType::BISHOP) | board.pieces(PieceType::QUEEN);
+            const auto straight = board.pieces(PieceType::ROOK) | board.pieces(PieceType::QUEEN);
+            for (;;)
+            {
+                auto attackers = (fixed | (attacks::bishop(target, occupied) & diagonal) |
+                                  (attacks::rook(target, occupied) & straight)) & occupied;
+                auto available = attackers & board.us(side);
+                if (!available)
+                    return side == us;
+                int role = 0;
+                for (; role < 5; ++role)
+                {
+                    auto candidates = available & board.pieces(PieceType(static_cast<PieceType::underlying>(role)));
+                    if (!candidates)
+                        continue;
+                    occupied.clear(candidates.pop());
+                    break;
+                }
+                if (role == 5)
+                    return (attackers & board.us(~side)) ? side == us : side != us;
+                balance = -balance - 1 - MG[role];
+                if (balance >= 0)
+                    return side != us;
+                side = ~side;
+            }
+        }
         int priority(Move m, Move tt_move, int ply) const
         {
             if (m == tt_move)
@@ -563,7 +707,7 @@ namespace jellyfish
             if (board.isCapture(m))
             {
                 int victim = m.typeOf() == Move::ENPASSANT ? 0 : int(board.at<PieceType>(m.to()));
-                return 1000000 + MG[victim] * 16 - MG[int(board.at<PieceType>(m.from()))] + promotion;
+                return (selective && losing_capture(m) ? -100000 : 1000000) + MG[victim] * 16 - MG[int(board.at<PieceType>(m.from()))] + promotion;
             }
             if (promotion)
                 return 900000 + promotion;
@@ -654,6 +798,9 @@ namespace jellyfish
             ordered(moves, Move(Move::NO_MOVE), ply);
             for (Move m : moves)
             {
+                if (selective && !checked && alpha > -MATE_THRESHOLD && board.occ().count() > 6 &&
+                    losing_capture(m) && board.givesCheck(m) == CheckType::NO_CHECK)
+                    continue;
                 const auto previous = push(m);
                 int score;
                 try
@@ -707,7 +854,7 @@ namespace jellyfish
                                std::abs(beta) < MATE_THRESHOLD && board.halfMoveClock() < 90 &&
                                board.occ().count() > 8 && board.hasNonPawnMaterial(board.sideToMove());
             const int evaluation = prune ? static_score() : 0;
-            if (prune && depth <= 6 && evaluation >= beta + 100 * depth)
+            if (prune && depth <= 7 && evaluation >= beta + 78 * depth)
                 return evaluation;
             if (prune && allow_null && depth >= 4 && evaluation >= beta)
             {
@@ -761,7 +908,7 @@ namespace jellyfish
                 const auto previous = push(m);
                 const bool gives_check = board.inCheck();
                 if (prune && late_quiet && !gives_check && best > -MATE_THRESHOLD && depth <= 3 &&
-                    index >= 3 + depth * depth && evaluation + 120 * depth <= alpha)
+                    index >= 3 + depth * depth && (depth <= 2 || evaluation + 110 * depth <= alpha))
                 {
                     pop(m, previous);
                     continue;
@@ -776,8 +923,8 @@ namespace jellyfish
                         int reduction = 0;
                         if (selective && depth >= 3 && index >= 3 && late_quiet && !gives_check && ply > 0)
                         {
-                            reduction = 1 + (index >= 7 && depth >= 5) + (index >= 14 && depth >= 7)
-                                        + (index >= 24 && depth >= 10) - !scout;
+                            reduction = 1 + (index >= 6 && depth >= 4) + (index >= 12 && depth >= 6)
+                                        + (index >= 20 && depth >= 8) - !scout;
                         }
                         score = -negamax(depth - 1 - reduction, -alpha - 1, -alpha, ply + 1);
                         if (reduction && score > alpha)
@@ -1036,6 +1183,20 @@ namespace jellyfish
     }
 }
 
+SC_API int sc_install_network(const unsigned char *data, size_t length)
+{
+    if (!data || length != sizeof(jellyfish::neural::Network))
+        return 0;
+    try
+    {
+        std::call_once(jellyfish::neural::initialized, [=] {
+            std::memcpy(&jellyfish::neural::network, data, length);
+            jellyfish::neural::enabled.store(true, std::memory_order_release);
+        });
+        return 1;
+    }
+    catch (...) { return 0; }
+}
 SC_API int sc_abi_version() { return 1; }
 SC_API void *sc_create(int mb)
 {
@@ -1122,7 +1283,8 @@ SC_API int sc_evaluate(const char *fen)
 {
     try
     {
-        return jellyfish::evaluate_terms(jellyfish::load_board(fen)).score({});
+        const auto board = jellyfish::load_board(fen);
+        return jellyfish::position_score(board, jellyfish::evaluate_terms(board), {});
     }
     catch (...)
     {
@@ -1136,7 +1298,11 @@ SC_API void *sc_create_weighted(int mb, const int *weights, size_t size)
 }
 SC_API int sc_evaluate_weighted(const char *fen, const int *weights, size_t size)
 {
-    try { return jellyfish::evaluate_terms(jellyfish::load_board(fen)).score(jellyfish::read_weights(weights, size)); }
+    try
+    {
+        const auto board = jellyfish::load_board(fen);
+        return jellyfish::position_score(board, jellyfish::evaluate_terms(board), jellyfish::read_weights(weights, size));
+    }
     catch (...) { return 1000000; }
 }
 SC_API int sc_eval_features(const char *fen, int *features, size_t size)
@@ -1145,10 +1311,11 @@ SC_API int sc_eval_features(const char *fen, int *features, size_t size)
     {
         if (!features || size != jellyfish::WEIGHT_COUNT)
             return 1000000;
-        const auto eval = jellyfish::evaluate_terms(jellyfish::load_board(fen));
+        const auto board = jellyfish::load_board(fen);
+        const auto eval = jellyfish::evaluate_terms(board);
         for (size_t i = 0; i < size; ++i)
             features[i] = eval.sign * eval.feature(i);
-        return eval.score({});
+        return jellyfish::position_score(board, eval, {});
     }
     catch (...) { return 1000000; }
 }

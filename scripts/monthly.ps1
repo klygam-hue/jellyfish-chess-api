@@ -19,6 +19,8 @@ try {
     if ($manifest.binary -notmatch '^jellyfish_native_[a-f0-9]+_r\d+\.dll$') { throw 'Build a portable native engine first' }
     $binary = "native/build/$($manifest.binary)"
     if ((Get-FileHash $binary).Hash -ne $manifest.binary_sha256) { throw 'Engine checksum mismatch' }
+    $networkHash = (Get-FileHash native/vendor/akimbo-v1.bin).Hash
+    if ($networkHash -ne '427ec8722bbadc8799c0b1d6a9bce725d4fe17df0a706bff17bab067466e4139') { throw 'Network checksum mismatch' }
     Copy-Item $engine "$package/$engine"
     Copy-Item $binary "$package/$binary"
     $manifest.compiler = @('zig','c++')
@@ -26,13 +28,17 @@ try {
     Copy-Item README.md,LICENSE,NOTICE.md,THIRD_PARTY.md,uci.bat $package
     Copy-Item native/vendor "$package/native/vendor" -Recurse
     $profile = "$package/data/evaluation.sqlite3"
-    if (Test-Path previous/evaluation.sqlite3) { Copy-Item previous/evaluation.sqlite3 $profile }
+    if (Test-Path previous/evaluation.sqlite3) {
+        $prior = Get-Content previous/training.json -Raw | ConvertFrom-Json
+        if ($prior.network_sha256 -eq $networkHash) { Copy-Item previous/evaluation.sqlite3 $profile }
+    }
     $env:JELLYFISH_TRAINING_DB = $profile
     $env:JELLYFISH_MEMORY_PATH = ':memory:'
     $seed = [int]($Tag.Substring(1).Replace('.', ''))
     $report = & "./$engine" train --games 48 --pairs 24 --nodes 40000 --max-plies 240 --seed $seed | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $report.promoted -isnot [bool] -or $report.positions -lt 32) { throw 'Invalid training report' }
     $report.PSObject.Properties.Remove('database')
+    $report | Add-Member -NotePropertyName network_sha256 -NotePropertyValue $networkHash
     $hasProfile = Test-Path -LiteralPath $profile
     $report | Add-Member -NotePropertyName has_profile -NotePropertyValue $hasProfile
     $report | Add-Member -NotePropertyName tag -NotePropertyValue $Tag
@@ -52,7 +58,7 @@ try {
     } finally { Pop-Location }
     $checksums = Get-ChildItem $assets -File | ForEach-Object { "$((Get-FileHash $_.FullName).Hash)  $($_.Name)" }
     $checksums | Set-Content "$assets/SHA256SUMS.txt" -Encoding ascii
-    $decision = if ($report.promoted) { 'The candidate passed validation and is included.' } else { 'The previous evaluation was retained.' }
+    $decision = if ($report.promoted) { 'The candidate passed validation and is included.' } else { 'The compatible baseline evaluation was retained.' }
     $match = $report.match
     @(
         "Windows x64 monthly build. Extract the ZIP and run uci.bat or rust-api/target/release/jellyfish-api.exe."

@@ -22,3 +22,11 @@ when distributing compiled libraries.
 ## Rust API dependencies
 
 The Rust API uses [Axum](https://github.com/tokio-rs/axum) and [Tokio](https://github.com/tokio-rs/tokio), both under the MIT license. It uses [Shakmaty](https://github.com/niklasf/shakmaty) under GPL-3.0-or-later for chess rules and notation. The pinned dependencies and versions are listed in rust-api/Cargo.lock. Dependencies retain the licenses and notices in their respective published source packages.
+
+## Akimbo neural network
+
+The embedded file `native/vendor/akimbo-v1.bin` contains the unmodified
+[Akimbo 1.0.0 weights](https://github.com/jw1912/akimbo/blob/3bfea08c8c56c462a28cb1f3b76a442938e8085f/resources/net.bin).
+Copyright (c) 2023 Jamie Whiting. The [MIT license](native/vendor/AKIMBO_LICENSE)
+is included with the source and Windows releases.
+SHA-256 `427ec8722bbadc8799c0b1d6a9bce725d4fe17df0a706bff17bab067466e4139`.
