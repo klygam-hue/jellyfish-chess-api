@@ -1,0 +1,91 @@
+name: Monthly Jellyfish release
+
+on:
+  schedule:
+    - cron: '17 6 1 * *'
+      timezone: Europe/Paris
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/monthly.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jellyfish-monthly
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' && github.repository == 'klygam-hue/jellyfish-chess-api'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select month and restore the last validated profile
+        id: month
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $month = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::UtcNow, 'Europe/Paris').ToString('yyyy.MM')
+          $tag = "v$month"
+          $releases = gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --slurp | ConvertFrom-Json
+          $monthly = @($releases | ForEach-Object { $_ } | Where-Object { $_.tag_name -match '^v\d{4}\.\d{2}$' -and !$_.draft })
+          if ($monthly.tag_name -contains $tag) {
+            "Already published $tag" >> $env:GITHUB_STEP_SUMMARY
+            return
+          }
+          $previous = $monthly | Where-Object { $_.tag_name -lt $tag } | Sort-Object tag_name -Descending | Select-Object -First 1
+          if ($previous) {
+            gh release download $previous.tag_name --pattern training.json --dir previous
+            $report = Get-Content previous/training.json -Raw | ConvertFrom-Json
+            if ($report.has_profile -eq $true) {
+              gh release download $previous.tag_name --pattern evaluation.sqlite3 --dir previous
+              if ((Get-FileHash previous/evaluation.sqlite3).Hash -ne $report.profile_sha256) { throw 'Profile checksum mismatch' }
+            } elseif ($report.has_profile -ne $false) { throw 'Missing profile metadata' }
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Build and test Windows x64
+        if: steps.month.outputs.tag != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = Join-Path $env:RUNNER_TEMP zig.zip
+          curl.exe -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip -o $archive
+          if ((Get-FileHash $archive).Hash -ne 'b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e') { throw 'Zig checksum mismatch' }
+          New-Item -ItemType Directory -Force tools/cpp-toolchain/ziglang | Out-Null
+          tar.exe -xf $archive --strip-components 1 -C tools/cpp-toolchain/ziglang
+          rustup update stable --no-self-update
+          cargo +stable run --release --locked --manifest-path rust-api/Cargo.toml -- build-native
+          cargo +stable test --release --locked --manifest-path rust-api/Cargo.toml
+      - name: Train, validate and test the release archive
+        if: steps.month.outputs.tag != ''
+        shell: pwsh
+        run: ./scripts/monthly.ps1 -Tag '${{ steps.month.outputs.tag }}'
+      - name: Publish once per month
+        if: steps.month.outputs.tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.month.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $assets = @(Get-ChildItem dist/assets -File | Select-Object -ExpandProperty FullName)
+          $draft = gh release list --limit 100 --json tagName,isDraft | ConvertFrom-Json | Where-Object { $_.tagName -eq $env:TAG -and $_.isDraft }
+          if ($draft) {
+            gh release upload $env:TAG @assets --clobber
+            gh release edit $env:TAG --target $env:GITHUB_SHA --notes-file dist/notes.md --draft=false
+          } else {
+            gh release create $env:TAG @assets --title "Jellyfish $env:TAG" --target $env:GITHUB_SHA --notes-file dist/notes.md
+          }
+          gh release view $env:TAG --json url --jq .url >> $env:GITHUB_STEP_SUMMARY

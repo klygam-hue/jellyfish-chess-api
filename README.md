@@ -26,6 +26,12 @@ cargo run --locked --release --manifest-path rust-api/Cargo.toml -- import --fil
 
 In a UCI-compatible chess program, use the built executable with the `uci` argument. Windows users can select `uci.bat` when their chess program accepts batch launchers. For deep searches, the default is one worker per physical core, up to 64 and within the process CPU limits. Use `JELLYFISH_SEARCH_THREADS` for the HTTP server, the UCI `Threads` option, or `--threads N` for terminal play and analysis. Exact node limits use one worker. Normal finite searches include the continuation review. UCI infinite and exact-node searches retain their original search behavior.
 
+## Monthly Windows releases
+
+The [monthly workflow](.github/workflows/monthly.yml) runs at 06:17 Europe/Paris on the first day of each month. The first deployment also runs the workflow. Use **Actions → Monthly Jellyfish release → Run workflow** on main to retry. An existing published tag such as v2027.01 skips that month.
+
+Each build restores the last accepted evaluation from the previous monthly release, runs the test suite, plays 48 training games and checks the candidate over 24 opening pairs. The Windows x64 ZIP includes the current validated evaluation. When the candidate misses the promotion threshold, the release notes identify the retained evaluation. Each release includes a training report and SHA-256 checksums. The packaging script tests a forced mate using the extracted archive before publication.
+
 ## Self-play training
 
 ```sh
